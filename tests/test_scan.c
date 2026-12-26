@@ -59,6 +59,21 @@ static int sizes_are_sorted(const Node *directory)
     return 1;
 }
 
+typedef struct {
+    size_t calls;
+    size_t entries;
+    size_t directories;
+} ProgressCapture;
+
+static void capture_progress(size_t entries, size_t directories, void *user_data)
+{
+    ProgressCapture *capture = user_data;
+
+    ++capture->calls;
+    capture->entries = entries;
+    capture->directories = directories;
+}
+
 int main(void)
 {
     char base[] = "/tmp/tuidirstat-scan-XXXXXX";
@@ -69,6 +84,7 @@ int main(void)
     char size[64];
     Node *tree;
     Node *node;
+    ProgressCapture progress = {0};
 
     CHECK(node_sort(NULL, SORT_BY_SIZE) == 0);
     CHECK(mkdtemp(base) != NULL);
@@ -93,8 +109,15 @@ int main(void)
     CHECK(symlink("tree", other) == 0);
 
     CHECK(snprintf(path, sizeof(path), "%s///", root) > 0);
-    tree = scan_directory(path, error, sizeof(error));
+    tree = scan_directory_with_progress(path,
+                                        error,
+                                        sizeof(error),
+                                        capture_progress,
+                                        &progress);
     CHECK(tree != NULL);
+    CHECK(progress.calls >= 2);
+    CHECK(progress.entries == 8);
+    CHECK(progress.directories == 2);
     CHECK(tree->type == NODE_DIRECTORY);
     CHECK(tree->parent == NULL);
     CHECK(tree->child_count == 6);

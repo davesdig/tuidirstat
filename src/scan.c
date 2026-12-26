@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #define SCAN_MAX_DEPTH 1024
@@ -24,6 +25,14 @@ typedef struct {
     size_t count;
     size_t capacity;
 } NameList;
+
+typedef struct {
+    ScanProgressCallback callback;
+    void *user_data;
+    size_t entries;
+    size_t directories;
+    struct timespec last_update;
+} ScanProgress;
 
 static void set_error(char *error, size_t error_size, const char *message)
 {
@@ -126,6 +135,49 @@ static void mark_scan_error(Node *node, int error_number)
 {
     node->scan_error = error_number;
     node->size_incomplete = 1;
+}
+
+static int64_t progress_milliseconds(const struct timespec *time_value)
+{
+    return (int64_t)time_value->tv_sec * 1000 + time_value->tv_nsec / 1000000;
+}
+
+static void progress_emit(ScanProgress *progress)
+{
+    struct timespec now;
+
+    if (progress == NULL || progress->callback == NULL) {
+        return;
+    }
+    progress->callback(progress->entries, progress->directories, progress->user_data);
+    if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+        progress->last_update = now;
+    }
+}
+
+static void progress_visit(ScanProgress *progress, int is_directory)
+{
+    struct timespec now;
+
+    if (progress == NULL) {
+        return;
+    }
+    ++progress->entries;
+    if (is_directory) {
+        ++progress->directories;
+    }
+    if (progress->callback == NULL) {
+        return;
+    }
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        if (progress->entries % 64 == 0) {
+            progress_emit(progress);
+        }
+        return;
+    }
+    if (progress_milliseconds(&now) - progress_milliseconds(&progress->last_update) >= 100) {
+        progress_emit(progress);
+    }
 }
 
 static void name_list_free(NameList *list)
@@ -240,6 +292,7 @@ static Node *scan_node(const char *path,
                        Node *parent,
                        const Ancestor *ancestors,
                        size_t depth,
+                       ScanProgress *progress,
                        char *error,
                        size_t error_size,
                        int *fatal_error)
@@ -257,10 +310,12 @@ static Node *scan_node(const char *path,
 
     if (fstatat(lookup_fd, lookup_name, &status, AT_SYMLINK_NOFOLLOW) != 0) {
         int saved_errno = errno;
+        progress_visit(progress, 0);
         close_owned_lookup(lookup_fd, owns_lookup_fd);
         mark_scan_error(node, saved_errno);
         return node;
     }
+    progress_visit(progress, S_ISDIR(status.st_mode));
 
     node->dev = status.st_dev;
     node->ino = status.st_ino;
@@ -401,6 +456,7 @@ static Node *scan_node(const char *path,
                                 node,
                                 &current,
                                 depth + 1,
+                                progress,
                                 error,
                                 error_size,
                                 fatal_error);
@@ -429,7 +485,10 @@ static Node *scan_node(const char *path,
     return node;
 }
 
-Node *scan_directory(const char *path, char *error, size_t error_size)
+static Node *scan_directory_impl(const char *path,
+                                 char *error,
+                                 size_t error_size,
+                                 ScanProgress *progress)
 {
     int fatal_error = 0;
     if (error != NULL && error_size > 0) {
@@ -495,6 +554,7 @@ Node *scan_directory(const char *path, char *error, size_t error_size)
                            NULL,
                            NULL,
                            0,
+                           progress,
                            error,
                            error_size,
                            &fatal_error);
@@ -518,6 +578,28 @@ Node *scan_directory(const char *path, char *error, size_t error_size)
         return NULL;
     }
     return root;
+}
+
+Node *scan_directory_with_progress(const char *path,
+                                   char *error,
+                                   size_t error_size,
+                                   ScanProgressCallback callback,
+                                   void *user_data)
+{
+    ScanProgress progress;
+
+    memset(&progress, 0, sizeof(progress));
+    progress.callback = callback;
+    progress.user_data = user_data;
+    progress_emit(&progress);
+    Node *root = scan_directory_impl(path, error, error_size, &progress);
+    progress_emit(&progress);
+    return root;
+}
+
+Node *scan_directory(const char *path, char *error, size_t error_size)
+{
+    return scan_directory_with_progress(path, error, error_size, NULL, NULL);
 }
 
 void node_free(Node *node)

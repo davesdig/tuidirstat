@@ -38,7 +38,18 @@ typedef enum {
  * as the final path component. Intermediate symlinks in the caller-supplied
  * path are resolved by the operating system. The returned tree is owned by
  * the caller and must be released with node_free(). */
+typedef void (*ScanProgressCallback)(size_t entries_scanned,
+                                     size_t directories_scanned,
+                                     void *user_data);
+
 Node *scan_directory(const char *path, char *error, size_t error_size);
+/* Scan with periodic progress notifications. The callback is invoked initially,
+ * periodically during traversal, and once more before returning. */
+Node *scan_directory_with_progress(const char *path,
+                                   char *error,
+                                   size_t error_size,
+                                   ScanProgressCallback callback,
+                                   void *user_data);
 void node_free(Node *node);
 /* Sort a directory tree iteratively. Returns 0 on success and -1 on allocation
  * failure. */

@@ -77,7 +77,11 @@ def test_navigation_and_mouse():
         write_file(os.path.join(root, "small"), 1)
         session = Session(root)
         try:
+            session.wait_for(b"Scanning: ")
             session.wait_for(b"tuidirstat")
+            assert os.fsencode(root) in session.output
+            assert b" entries | " in session.output
+            assert b" directories" in session.output
             marked = session.mark()
             session.send(b"\r")
             session.wait_for(os.fsencode(os.path.join(root, "sub")), marked)

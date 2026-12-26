@@ -43,7 +43,9 @@ sanitizers enabled.
 The default directory is the current working directory. A directory beginning
 with `-` can be passed after `--`, for example `./tuidirstat -- -data`.
 The input and output must be attached to a terminal. The interface needs at
-least 20 columns by 8 rows.
+least 20 columns by 8 rows. While scanning, a progress line shows the selected
+directory and live counts of entries and directories scanned; final counts are
+shown before the interactive interface opens.
 
 ## Controls
 
@@ -99,5 +101,6 @@ The tests cover logical and sparse file sizes, hidden entries, sorting,
 symlinks (including a symlink passed with a trailing slash), unreadable
 children when running unprivileged, treemap ordering, zero-sized entries,
 rectangle coverage, overlap prevention, randomized geometry, and coordinate
-boundaries. The PTY tests additionally cover keyboard and mouse navigation,
-Home/End variants, unreadable directories, resizing, and filename sanitization.
+boundaries. Scanner tests also verify progress callback counts. The PTY tests
+verify scan feedback and cover keyboard and mouse navigation, Home/End variants,
+unreadable directories, resizing, and filename sanitization.
