@@ -1,0 +1,48 @@
+#ifndef TUIDIRSTAT_SCAN_H
+#define TUIDIRSTAT_SCAN_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+typedef enum {
+    NODE_FILE,
+    NODE_DIRECTORY,
+    NODE_SYMLINK,
+    NODE_OTHER,
+    NODE_ERROR
+} NodeType;
+
+typedef struct Node {
+    char *name;
+    char *path;
+    NodeType type;
+    dev_t dev;
+    ino_t ino;
+    uint64_t total_size;
+    int scan_error;
+    /* A descendant could not be read, or a size total overflowed. */
+    int size_incomplete;
+    struct Node *parent;
+    struct Node **children;
+    size_t child_count;
+    size_t child_capacity;
+} Node;
+
+typedef enum {
+    SORT_BY_SIZE,
+    SORT_BY_NAME
+} SortMode;
+
+/* Scan path without following symbolic links encountered during traversal or
+ * as the final path component. Intermediate symlinks in the caller-supplied
+ * path are resolved by the operating system. The returned tree is owned by
+ * the caller and must be released with node_free(). */
+Node *scan_directory(const char *path, char *error, size_t error_size);
+void node_free(Node *node);
+/* Sort a directory tree iteratively. Returns 0 on success and -1 on allocation
+ * failure. */
+int node_sort(Node *directory, SortMode mode);
+void human_size(uint64_t bytes, char *buffer, size_t buffer_size);
+
+#endif

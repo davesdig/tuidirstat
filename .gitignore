@@ -1,0 +1,17 @@
+# Native build outputs
+/tuidirstat
+*.o
+
+# Test executables
+/tests/test_scan
+/tests/test_layout
+/tests/test_scan_sanitize
+/tests/test_layout_sanitize
+
+# Python test caches
+__pycache__/
+*.py[cod]
+
+# Crash dumps
+core
+core.*
