@@ -493,23 +493,6 @@ static char node_type_marker(const Node *node)
     return '?';
 }
 
-static const char *node_type_name(const Node *node)
-{
-    switch (node->type) {
-    case NODE_DIRECTORY:
-        return "Directory";
-    case NODE_FILE:
-        return "Regular file";
-    case NODE_SYMLINK:
-        return "Symbolic link";
-    case NODE_OTHER:
-        return "Other";
-    case NODE_ERROR:
-        return "Error";
-    }
-    return "Unknown";
-}
-
 static void draw_list_type_block(int row, const Node *node, size_t index)
 {
     cursor_to(row, 2);
@@ -756,18 +739,6 @@ static void format_modification_date(const Node *node, char *buffer, size_t buff
     }
 }
 
-static void format_modification_timestamp(const Node *node, char *buffer,
-                                          size_t buffer_size)
-{
-    struct tm local_time;
-
-    if (!node->modification_time_valid ||
-        localtime_r(&node->modification_time, &local_time) == NULL ||
-        strftime(buffer, buffer_size, "%Y-%m-%d %H:%M:%S", &local_time) == 0) {
-        snprintf(buffer, buffer_size, "----------");
-    }
-}
-
 static void draw_list(Ui *ui)
 {
     size_t count = ui->current->child_count;
@@ -908,6 +879,7 @@ static void draw_details_dialog(Ui *ui)
     Rect dialog;
     char size[32];
     char timestamp[32];
+    char status[256];
     char line[1024];
     int width = ui->layout.columns - 4;
     int height = 12;
@@ -943,13 +915,13 @@ static void draw_details_dialog(Ui *ui)
     draw_detail_line(dialog, row++, line);
     snprintf(line, sizeof(line), "Path: %s", node->path);
     draw_detail_line(dialog, row++, line);
-    snprintf(line, sizeof(line), "Type: %s", node_type_name(node));
+    snprintf(line, sizeof(line), "Type: %s", node_type_label(node));
     draw_detail_line(dialog, row++, line);
     human_size(node->total_size, size, sizeof(size));
     snprintf(line, sizeof(line), "Size: %s (%llu bytes)", size,
              (unsigned long long)node->total_size);
     draw_detail_line(dialog, row++, line);
-    format_modification_timestamp(node, timestamp, sizeof(timestamp));
+    node_modification_timestamp(node, timestamp, sizeof(timestamp));
     snprintf(line, sizeof(line), "Modified: %s", timestamp);
     draw_detail_line(dialog, row++, line);
     snprintf(line, sizeof(line), "Device: %llu  Inode: %llu",
@@ -959,13 +931,8 @@ static void draw_details_dialog(Ui *ui)
         snprintf(line, sizeof(line), "Entries: %zu", node->child_count);
         draw_detail_line(dialog, row++, line);
     }
-    if (node->scan_error != 0) {
-        snprintf(line, sizeof(line), "Status: %s", strerror(node->scan_error));
-    } else if (node->size_incomplete) {
-        snprintf(line, sizeof(line), "Status: incomplete sizes");
-    } else {
-        snprintf(line, sizeof(line), "Status: OK");
-    }
+    node_status_string(node, status, sizeof(status));
+    snprintf(line, sizeof(line), "Status: %s", status);
     draw_detail_line(dialog, row, line);
 }
 

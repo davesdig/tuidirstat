@@ -6,6 +6,7 @@
 #include "version.h"
 
 #include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,16 +24,21 @@ typedef struct {
 
 static void print_usage(FILE *stream, const char *program)
 {
-    fprintf(stream, "Usage: %s [-a] [-q] [-H] [-V] [-o [file]] [--] [directory]\n", program);
+    fprintf(stream, "Usage: %s [-a] [-q] [-H] [-v] [-p] [-V] [-o [file]] [-j [file]] [--depth N] [--] [directory]\n", program);
     fprintf(stream, "Scan directory and display a WinDirStat-style terminal treemap.\n");
     fprintf(stream, "-a Include virtual filesystem directories such as proc and sysfs.\n");
     fprintf(stream, "-q, --quiet Skip the splash screen; requires a root directory.\n");
     fprintf(stream, "-H, --human-readable Use human-readable sizes with -o.\n");
+    fprintf(stream, "-v, --verbose Show details-dialog metadata; implies output mode.\n");
+    fprintf(stream, "-p, --pretty Pretty-print JSON; implies --json.\n");
     fprintf(stream, "-o, --output[=file] Write root-level results as text; implies quiet.\n");
     fprintf(stream, "    Without a file, write to stdout. Use -o file directory or\n");
     fprintf(stream, "    --output=file directory to select a file explicitly.\n");
+    fprintf(stream, "-j, --json[=file] Write a JSON tree; implies quiet.\n");
+    fprintf(stream, "    Use --depth N to select JSON depth (default: 1; 0 is root only).\n");
+    fprintf(stream, "-d, --depth N Set the JSON output depth.\n");
     fprintf(stream, "-V, --version Print version information.\n");
-    fprintf(stream, "With no directory, open the picker in interactive mode.\n");
+    fprintf(stream, "With no directory and no output option, open the picker.\n");
 }
 
 typedef struct {
@@ -46,7 +52,12 @@ typedef struct {
     int include_virtual;
     int quiet;
     int output_mode;
+    int json_mode;
     int human_readable;
+    int verbose;
+    int pretty;
+    int depth_set;
+    size_t depth;
     int show_help;
     int show_version;
 } CommandLineOptions;
@@ -57,6 +68,28 @@ static void set_command_line_error(char *error, size_t error_size,
     if (error != NULL && error_size > 0) {
         snprintf(error, error_size, "%s", message);
     }
+}
+
+static int parse_depth_argument(const char *value, size_t *depth,
+                                char *error, size_t error_size)
+{
+    char *end;
+    unsigned long long parsed;
+
+    if (value == NULL || value[0] < '0' || value[0] > '9') {
+        set_command_line_error(error, error_size,
+                               "depth must be a non-negative integer");
+        return -1;
+    }
+    errno = 0;
+    parsed = strtoull(value, &end, 10);
+    if (errno != 0 || *end != '\0' || parsed > (unsigned long long)SIZE_MAX) {
+        set_command_line_error(error, error_size,
+                               "depth must be a non-negative integer");
+        return -1;
+    }
+    *depth = (size_t)parsed;
+    return 0;
 }
 
 /* Parse options before applying the optional output filename. Deferring that
@@ -74,6 +107,7 @@ static int parse_command_line(int argc, char **argv, CommandLineOptions *options
     int i;
 
     memset(options, 0, sizeof(*options));
+    options->depth = 1;
     if (positional == NULL) {
         set_command_line_error(error, error_size, "out of memory");
         return -1;
@@ -112,6 +146,52 @@ static int parse_command_line(int argc, char **argv, CommandLineOptions *options
             (strcmp(argument, "-H") == 0 ||
              strcmp(argument, "--human-readable") == 0)) {
             options->human_readable = 1;
+            continue;
+        }
+        if (!end_options &&
+            (strcmp(argument, "-v") == 0 || strcmp(argument, "--verbose") == 0)) {
+            options->verbose = 1;
+            continue;
+        }
+        if (!end_options &&
+            (strcmp(argument, "-p") == 0 || strcmp(argument, "--pretty") == 0)) {
+            options->pretty = 1;
+            continue;
+        }
+        if (!end_options &&
+            (strcmp(argument, "-d") == 0 || strcmp(argument, "--depth") == 0)) {
+            if (i + 1 >= argc ||
+                parse_depth_argument(argv[i + 1], &options->depth,
+                                     error, error_size) != 0) {
+                if (i + 1 >= argc) {
+                    set_command_line_error(error, error_size,
+                                           "depth requires a value");
+                }
+                goto done;
+            }
+            options->depth_set = 1;
+            ++i;
+            continue;
+        }
+        if (!end_options && strncmp(argument, "--depth=", 8) == 0) {
+            if (parse_depth_argument(argument + 8, &options->depth,
+                                     error, error_size) != 0) {
+                goto done;
+            }
+            options->depth_set = 1;
+            continue;
+        }
+        if (!end_options && strncmp(argument, "-d", 2) == 0 &&
+            argument[2] != '\0') {
+            value = argument + 2;
+            if (*value == '=') {
+                ++value;
+            }
+            if (parse_depth_argument(value, &options->depth,
+                                     error, error_size) != 0) {
+                goto done;
+            }
+            options->depth_set = 1;
             continue;
         }
         if (!end_options &&
@@ -164,6 +244,59 @@ static int parse_command_line(int argc, char **argv, CommandLineOptions *options
             output_index = i;
             continue;
         }
+        if (!end_options &&
+            (strcmp(argument, "-j") == 0 || strcmp(argument, "--json") == 0)) {
+            if (options->output_mode) {
+                set_command_line_error(error, error_size,
+                                       "output option specified more than once");
+                goto done;
+            }
+            options->output_mode = 1;
+            options->json_mode = 1;
+            output_index = i;
+            output_separate = 1;
+            continue;
+        }
+        if (!end_options && strncmp(argument, "--json=", 7) == 0) {
+            value = argument + 7;
+            if (*value == '\0') {
+                set_command_line_error(error, error_size,
+                                       "output filename cannot be empty");
+                goto done;
+            }
+            if (options->output_mode) {
+                set_command_line_error(error, error_size,
+                                       "output option specified more than once");
+                goto done;
+            }
+            options->output_mode = 1;
+            options->json_mode = 1;
+            options->output_file = value;
+            output_index = i;
+            continue;
+        }
+        if (!end_options && strncmp(argument, "-j", 2) == 0 &&
+            argument[2] != '\0') {
+            value = argument + 2;
+            if (*value == '=') {
+                ++value;
+            }
+            if (*value == '\0') {
+                set_command_line_error(error, error_size,
+                                       "output filename cannot be empty");
+                goto done;
+            }
+            if (options->output_mode) {
+                set_command_line_error(error, error_size,
+                                       "output option specified more than once");
+                goto done;
+            }
+            options->output_mode = 1;
+            options->json_mode = 1;
+            options->output_file = value;
+            output_index = i;
+            continue;
+        }
         if (!end_options && argument[0] == '-' && argument[1] != '\0' &&
             strcmp(argument, "-") != 0) {
             if (error != NULL && error_size > 0) {
@@ -174,6 +307,22 @@ static int parse_command_line(int argc, char **argv, CommandLineOptions *options
         positional[positional_count].value = argument;
         positional[positional_count].argument_index = i;
         ++positional_count;
+    }
+
+    if (options->pretty && !options->json_mode) {
+        if (options->output_mode) {
+            set_command_line_error(error, error_size, "--pretty requires --json");
+            goto done;
+        }
+        options->output_mode = 1;
+        options->json_mode = 1;
+    }
+    if (options->verbose && !options->output_mode) {
+        options->output_mode = 1;
+    }
+    if (options->depth_set && !options->json_mode) {
+        set_command_line_error(error, error_size, "--depth requires --json");
+        goto done;
     }
 
     if (options->output_mode && output_separate) {
@@ -252,7 +401,11 @@ int main(int argc, char **argv)
     int include_virtual;
     int quiet;
     int output_mode;
+    int json_mode;
     int human_readable;
+    int verbose;
+    int pretty;
+    size_t depth;
     const char *output_file;
     CommandLineOptions command_line;
 
@@ -275,7 +428,11 @@ int main(int argc, char **argv)
     include_virtual = command_line.include_virtual;
     quiet = command_line.quiet;
     output_mode = command_line.output_mode;
+    json_mode = command_line.json_mode;
     human_readable = command_line.human_readable;
+    verbose = command_line.verbose;
+    pretty = command_line.pretty;
+    depth = command_line.depth;
     output_file = command_line.output_file;
     if (output_mode) {
         quiet = 1;
@@ -319,8 +476,16 @@ int main(int argc, char **argv)
             }
             close_stream = 1;
         }
-        result = write_root_level_results_with_options(root, stream, human_readable,
-                                                       error, sizeof(error));
+        if (json_mode) {
+            result = write_json_results_with_options(root, stream, depth, verbose,
+                                                     pretty, error, sizeof(error));
+        } else if (verbose) {
+            result = write_verbose_results(root, stream, error, sizeof(error));
+        } else {
+            result = write_root_level_results_with_options(root, stream,
+                                                           human_readable,
+                                                           error, sizeof(error));
+        }
         if (close_stream && fclose(stream) != 0 && result == 0) {
             snprintf(error, sizeof(error), "could not close output: %s",
                      strerror(errno));

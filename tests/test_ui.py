@@ -2,6 +2,7 @@
 """Linux pseudo-terminal regression tests for the interactive interface."""
 
 import fcntl
+import json
 import os
 import pty
 import re
@@ -864,6 +865,120 @@ def test_output_option():
         assert b"choose root directory" not in result.stdout + result.stderr
 
 
+def test_json_and_verbose_options():
+    with tempfile.TemporaryDirectory(prefix="tuidirstat-json-") as base:
+        root = os.path.join(base, "scan")
+        os.mkdir(root)
+        write_file(os.path.join(root, "a"), 3)
+        os.mkdir(os.path.join(root, "sub"))
+        write_file(os.path.join(root, "sub", "nested"), 7)
+        os.mkdir(os.path.join(root, "sub", "deep"))
+        write_file(os.path.join(root, "sub", "deep", "leaf"), 2)
+        special_name = "quote\"\\\n"
+        write_file(os.path.join(root, special_name), 1)
+
+        def run_output(arguments):
+            return subprocess.run([BINARY] + arguments,
+                                  stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE,
+                                  timeout=5, check=False)
+
+        def read_json(result):
+            assert result.returncode == 0
+            assert result.stderr == b""
+            return json.loads(result.stdout.decode("utf-8"))
+
+        # The default JSON depth includes the root and its immediate children.
+        payload = read_json(run_output(["--json", root]))
+        assert payload["path"] == root
+        assert payload["type"] == "directory"
+        children = {child["name"]: child for child in payload["children"]}
+        assert set(children) == {"a", "sub", special_name}
+        assert children["sub"]["size"] == 9
+        assert "children" not in children["sub"]
+        assert children[special_name]["size"] == 1
+
+        # Pretty mode is indented, valid JSON and implies JSON when used alone.
+        pretty_result = run_output(["--json", "--pretty", root])
+        assert pretty_result.returncode == 0
+        assert pretty_result.stderr == b""
+        assert pretty_result.stdout.startswith(b"{\n  \"name\":")
+        assert b"\n    {\n      \"name\":" in pretty_result.stdout
+        assert json.loads(pretty_result.stdout) == payload
+        pretty_alone = run_output(["--pretty", root])
+        assert pretty_alone.returncode == 0
+        assert json.loads(pretty_alone.stdout) == payload
+
+        # Depth zero emits only the root; deeper values include descendants.
+        payload = read_json(run_output(["-j", "--depth", "0", root]))
+        assert "children" not in payload
+        payload = read_json(run_output(["-j", "-d2", root]))
+        sub = next(child for child in payload["children"]
+                   if child["name"] == "sub")
+        assert {child["name"] for child in sub["children"]} == {"nested", "deep"}
+        deep = next(child for child in sub["children"]
+                    if child["name"] == "deep")
+        assert "children" not in deep
+        payload = read_json(run_output(["--json", "--depth=3", root]))
+        sub = next(child for child in payload["children"]
+                   if child["name"] == "sub")
+        deep = next(child for child in sub["children"]
+                    if child["name"] == "deep")
+        assert [child["name"] for child in deep["children"]] == ["leaf"]
+
+        # JSON accepts the same separate and attached output filenames as text.
+        output = os.path.join(base, "results.json")
+        result = run_output(["-j", output, root])
+        assert result.returncode == 0
+        assert result.stdout == b"" and result.stderr == b""
+        with open(output, "rb") as stream:
+            assert json.loads(stream.read())["path"] == root
+        for option in ("--json=", "-j"):
+            attached = os.path.join(base, "attached-" + str(len(option)) + ".json")
+            result = run_output([option + attached, root])
+            assert result.returncode == 0
+            assert result.stdout == b"" and result.stderr == b""
+            with open(attached, "rb") as stream:
+                assert json.loads(stream.read())["path"] == root
+
+        # Verbose JSON includes the details-dialog metadata.
+        payload = read_json(run_output(["--json", "--verbose", root]))
+        for key in ("size_human", "modified", "device", "inode", "status"):
+            assert key in payload
+        assert payload["entries"] == 3
+        sub = next(child for child in payload["children"]
+                   if child["name"] == "sub")
+        assert sub["entries"] == 2
+        regular = next(child for child in payload["children"]
+                       if child["name"] == "a")
+        assert "entries" not in regular
+        assert regular["status"] == "OK"
+
+        # Verbose text prints the same fields as details blocks.
+        result = run_output(["--verbose", root])
+        assert result.returncode == 0 and result.stderr == b""
+        text = result.stdout.decode("utf-8")
+        for needle in ("Name: ", "Path: ", "Type: Regular file",
+                       "Size: 3 B (3 bytes)", "Modified: ", "Device: ",
+                       "Inode: ", "Entries: 2", "Status: OK"):
+            assert needle in text
+        result = run_output(["-o", "--verbose", root])
+        assert result.returncode == 0
+        assert b"Name: " in result.stdout and b"Status: OK" in result.stdout
+
+        # Depth is JSON-only and must be a non-negative integer.
+        for arguments in (["--depth", "2", root],
+                          ["--json", "--depth", "-1", root],
+                          ["--json", "--depth", "invalid", root]):
+            result = run_output(arguments)
+            assert result.returncode != 0
+            assert b"choose root directory" not in result.stdout + result.stderr
+        result = run_output(["-o", "--pretty", root])
+        assert result.returncode != 0
+        assert b"--pretty requires --json" in result.stderr
+
+
 def test_version_option():
     for option in ("-V", "--version"):
         result = subprocess.run([BINARY, option], check=True,
@@ -883,6 +998,7 @@ def main():
     test_virtual_filesystem_notice()
     test_quiet_option()
     test_output_option()
+    test_json_and_verbose_options()
     test_navigation_and_mouse()
     test_file_double_click_headless()
     test_file_double_click_graphical()

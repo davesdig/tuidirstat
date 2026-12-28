@@ -887,6 +887,46 @@ int node_sort(Node *directory, SortMode mode)
     }
 }
 
+const char *node_type_label(const Node *node)
+{
+    switch (node->type) {
+    case NODE_FILE:
+        return "Regular file";
+    case NODE_DIRECTORY:
+        return "Directory";
+    case NODE_SYMLINK:
+        return "Symbolic link";
+    case NODE_OTHER:
+        return "Other";
+    case NODE_ERROR:
+        return "Error";
+    }
+    return "Unknown";
+}
+
+void node_modification_timestamp(const Node *node, char *buffer,
+                                 size_t buffer_size)
+{
+    struct tm local_time;
+
+    if (!node->modification_time_valid ||
+        localtime_r(&node->modification_time, &local_time) == NULL ||
+        strftime(buffer, buffer_size, "%Y-%m-%d %H:%M:%S", &local_time) == 0) {
+        snprintf(buffer, buffer_size, "----------");
+    }
+}
+
+void node_status_string(const Node *node, char *buffer, size_t buffer_size)
+{
+    if (node->scan_error != 0) {
+        snprintf(buffer, buffer_size, "%s", strerror(node->scan_error));
+    } else if (node->size_incomplete) {
+        snprintf(buffer, buffer_size, "incomplete sizes");
+    } else {
+        snprintf(buffer, buffer_size, "OK");
+    }
+}
+
 void human_size(uint64_t bytes, char *buffer, size_t buffer_size)
 {
     static const char *const units[] = {"B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"};

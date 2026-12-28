@@ -89,6 +89,11 @@ Node *scan_directory_with_progress_ex_options(const char *path,
                                               ScanProgressCallbackEx callback,
                                               void *user_data);
 void node_free(Node *node);
+/* Shared metadata formatting used by the details dialog and text/JSON output. */
+const char *node_type_label(const Node *node);
+void node_modification_timestamp(const Node *node, char *buffer,
+                                 size_t buffer_size);
+void node_status_string(const Node *node, char *buffer, size_t buffer_size);
 /* Sort a directory tree iteratively. Returns 0 on success and -1 on allocation
  * failure. */
 int node_sort(Node *directory, SortMode mode);

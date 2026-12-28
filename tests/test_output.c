@@ -54,7 +54,7 @@ int main(void)
     char empty[512];
     char path[512];
     char error[256];
-    char output[1024];
+    char output[8192];
     const char expected[] = "1024  file       kib\n"
                             "7     directory  sub\n"
                             "3     file       a\n"
@@ -100,6 +100,65 @@ int main(void)
     CHECK(strcmp(output, human_expected) == 0);
     CHECK(strstr(output, "\t") == NULL);
     CHECK(fclose(stream) == 0);
+
+    stream = tmpfile();
+    CHECK(stream != NULL);
+    CHECK(write_json_results(tree, stream, 1, 0, error, sizeof(error)) == 0);
+    CHECK(read_output(stream, output, sizeof(output)) > 0);
+    CHECK(strstr(output, "\"name\":\"sub\"") != NULL);
+    CHECK(strstr(output, "\"name\":\"nested\"") == NULL);
+    CHECK(strstr(output, "tab\\tname") != NULL);
+    CHECK(fclose(stream) == 0);
+
+    stream = tmpfile();
+    CHECK(stream != NULL);
+    CHECK(write_json_results(tree, stream, 2, 0, error, sizeof(error)) == 0);
+    CHECK(read_output(stream, output, sizeof(output)) > 0);
+    CHECK(strstr(output, "\"name\":\"nested\"") != NULL);
+    CHECK(fclose(stream) == 0);
+
+    stream = tmpfile();
+    CHECK(stream != NULL);
+    CHECK(write_json_results(tree, stream, 0, 0, error, sizeof(error)) == 0);
+    CHECK(read_output(stream, output, sizeof(output)) > 0);
+    CHECK(strstr(output, "\"children\"") == NULL);
+    CHECK(fclose(stream) == 0);
+
+    stream = tmpfile();
+    CHECK(stream != NULL);
+    CHECK(write_json_results_with_options(tree, stream, 1, 0, 1,
+                                          error, sizeof(error)) == 0);
+    CHECK(read_output(stream, output, sizeof(output)) > 0);
+    CHECK(strstr(output, "{\n  \"name\":") != NULL);
+    CHECK(strstr(output, "\n    {\n      \"name\": \"sub\"") != NULL);
+    CHECK(fclose(stream) == 0);
+
+    stream = tmpfile();
+    CHECK(stream != NULL);
+    CHECK(write_json_results(tree, stream, 1, 1, error, sizeof(error)) == 0);
+    CHECK(read_output(stream, output, sizeof(output)) > 0);
+    CHECK(strstr(output, "\"size_human\"") != NULL);
+    CHECK(strstr(output, "\"modified\"") != NULL);
+    CHECK(strstr(output, "\"device\"") != NULL);
+    CHECK(strstr(output, "\"inode\"") != NULL);
+    CHECK(strstr(output, "\"entries\"") != NULL);
+    CHECK(strstr(output, "\"status\":\"OK\"") != NULL);
+    CHECK(fclose(stream) == 0);
+
+    stream = tmpfile();
+    CHECK(stream != NULL);
+    CHECK(write_verbose_results(tree, stream, error, sizeof(error)) == 0);
+    CHECK(read_output(stream, output, sizeof(output)) > 0);
+    CHECK(strstr(output, "Name: ") != NULL);
+    CHECK(strstr(output, "Path: ") != NULL);
+    CHECK(strstr(output, "Type: Regular file") != NULL);
+    CHECK(strstr(output, "Size: ") != NULL);
+    CHECK(strstr(output, "Modified: ") != NULL);
+    CHECK(strstr(output, "Device: ") != NULL);
+    CHECK(strstr(output, "Inode: ") != NULL);
+    CHECK(strstr(output, "Entries: ") != NULL);
+    CHECK(strstr(output, "Status: OK") != NULL);
+    CHECK(fclose(stream) == 0);
     node_free(tree);
 
     CHECK(snprintf(empty, sizeof(empty), "%s/empty", base) > 0);
@@ -115,5 +174,7 @@ int main(void)
 
     CHECK(write_root_level_results(NULL, stdout, error, sizeof(error)) == -1);
     CHECK(error[0] != '\0');
+    CHECK(write_json_results(NULL, stdout, 1, 0, error, sizeof(error)) == -1);
+    CHECK(write_verbose_results(NULL, stdout, error, sizeof(error)) == -1);
     return 0;
 }

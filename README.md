@@ -26,7 +26,7 @@ make
 ```
 
 This produces the native Linux executable `./tuidirstat`. The build uses strict
-warnings as errors. To run the scanner, layout, and text-output tests:
+warnings as errors. To run the scanner, layout, and output tests:
 
 ```sh
 make test
@@ -55,7 +55,7 @@ current version.
 ## Run
 
 ```sh
-./tuidirstat [-a] [-q] [-H] [-V] [-o [file]] [--] [directory]
+./tuidirstat [-a] [-q] [-H] [-v] [-p] [-V] [-o [file]] [-j [file]] [--depth N] [--] [directory]
 ```
 
 With a directory argument, that directory is scanned directly. A directory
@@ -86,8 +86,43 @@ The first command writes to stdout. The other commands write to `results.txt`;
 `-o file directory` and `--output=file directory` are equivalent. An attached
 short form such as `-oresults.txt` is also accepted. Use `-` as the filename for
 stdout explicitly. The human-readable flag may appear before or after the
-output option and directory. Output mode performs one scan and writes diagnostics
-to stderr, leaving stdout reserved for the result rows.
+output option and directory. Text and JSON output modes perform one scan and
+write diagnostics to stderr, leaving stdout reserved for the result rows.
+
+Use `-j` or `--json` to write JSON to stdout or a file. It accepts the same
+filename forms as `-o`, including `-j results.json /path`,
+`--json=results.json /path`, and `-` for stdout. JSON output implies quiet mode
+and requires a directory argument. The root is a JSON object with `name`, `path`,
+`type`, and numeric `size` fields; `size` is always a raw byte count. When depth
+remains, directory objects contain a `children` array.
+
+The default JSON depth is 1, which includes the root and its immediate children.
+Use `-d N`, `--depth N`, or `--depth=N` to select another depth: `0` emits only
+the root, `1` includes immediate children, `2` includes grandchildren, and so on.
+Depth limits the JSON output, not the scan needed to calculate complete sizes.
+For example:
+
+```sh
+./tuidirstat --json /path
+./tuidirstat --json --depth 2 /path
+./tuidirstat --json results.json --depth 2 /path
+```
+
+JSON is compact by default. Use `-p` or `--pretty` for indented, multi-line
+JSON. Pretty mode implies `--json` when used alone, works with `--depth` and
+`--verbose`, and cannot be combined with text output `-o`:
+
+```sh
+./tuidirstat --json --pretty /path
+./tuidirstat --pretty --depth 2 /path
+```
+
+Use `-v` or `--verbose` to include the information shown by the interactive
+details dialog. With `-o`, verbose mode prints one details block per root-level
+entry. With `--json`, it adds `size_human`, `modified`, `device`, `inode`,
+`entries` for directories, and `status` to each JSON object. Without either
+output option, verbose mode implies text output to stdout. The shared metadata
+formatting keeps these fields consistent with the details dialog.
 
 By default, virtual filesystem mount points such as `/proc` and `/sys` are not
 traversed. Use `-a` to include these
