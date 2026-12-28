@@ -6,6 +6,7 @@
 #include "delete.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <locale.h>
 #include <poll.h>
@@ -16,6 +17,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -35,6 +37,7 @@ typedef enum {
     ACTION_QUIT,
     ACTION_RESIZE,
     ACTION_RENDER,
+    ACTION_TIMEOUT,
     ACTION_UP,
     ACTION_DOWN,
     ACTION_PAGE_UP,
@@ -119,6 +122,7 @@ typedef struct {
     int details_open;
     Node *details_node;
     char notice[256];
+    int64_t notice_expires;
 } Ui;
 
 static volatile sig_atomic_t stop_requested = 0;
@@ -144,6 +148,17 @@ static int64_t monotonic_milliseconds(void)
         return 0;
     }
     return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static int notice_expired(Ui *ui)
+{
+    if (ui->notice_expires == 0 ||
+        monotonic_milliseconds() < ui->notice_expires) {
+        return 0;
+    }
+    ui->notice[0] = '\0';
+    ui->notice_expires = 0;
+    return 1;
 }
 
 static void cursor_to(int row, int column)
@@ -404,20 +419,19 @@ static const char *border_style(const Node *node, int selected)
 static void draw_border(Rect rectangle, const Node *node, int selected)
 {
     const char *style = border_style(node, selected);
-    char horizontal = node->type == NODE_DIRECTORY ? '=' : '-';
 
     if (rectangle.width == 1 || rectangle.height == 1) {
         for (int row = 0; row < rectangle.height; ++row) {
             cursor_to(rectangle.y + row, rectangle.x);
             fputs(style, stdout);
             if (rectangle.width == 1 && rectangle.height == 1) {
-                fputc('+', stdout);
+                fputs("┼", stdout);
             } else if (rectangle.height == 1) {
                 for (int column = 0; column < rectangle.width; ++column) {
-                    fputc(horizontal, stdout);
+                    fputs("─", stdout);
                 }
             } else {
-                fputc('|', stdout);
+                fputs("│", stdout);
             }
             fputs("\033[0m", stdout);
         }
@@ -426,33 +440,29 @@ static void draw_border(Rect rectangle, const Node *node, int selected)
 
     cursor_to(rectangle.y, rectangle.x);
     fputs(style, stdout);
-    fputc('+', stdout);
+    fputs("┌", stdout);
     for (int column = 1; column < rectangle.width - 1; ++column) {
-        fputc(horizontal, stdout);
+        fputs("─", stdout);
     }
-    fputc('+', stdout);
-    fputs("\033[0m", stdout);
+    fputs("┐\033[0m", stdout);
 
     for (int row = 1; row < rectangle.height - 1; ++row) {
         cursor_to(rectangle.y + row, rectangle.x);
         fputs(style, stdout);
-        fputc('|', stdout);
-        fputs("\033[0m", stdout);
+        fputs("│\033[0m", stdout);
         cursor_to(rectangle.y + row, rectangle.x + rectangle.width - 1);
         fputs(style, stdout);
-        fputc('|', stdout);
-        fputs("\033[0m", stdout);
+        fputs("│\033[0m", stdout);
     }
 
     if (rectangle.height > 1) {
         cursor_to(rectangle.y + rectangle.height - 1, rectangle.x);
         fputs(style, stdout);
-        fputc('+', stdout);
+        fputs("└", stdout);
         for (int column = 1; column < rectangle.width - 1; ++column) {
-            fputc(horizontal, stdout);
+            fputs("─", stdout);
         }
-        fputc('+', stdout);
-        fputs("\033[0m", stdout);
+        fputs("┘\033[0m", stdout);
     }
 }
 
@@ -818,14 +828,15 @@ static void draw_list(Ui *ui)
     }
 }
 
-static void draw_popup_frame(Rect rectangle)
+static void draw_popup_frame(Rect rectangle, int filled)
 {
+    const char *fill_style = filled ? "\033[47;30m" : "\033[0m";
+
     if (rectangle.width < 2 || rectangle.height < 2) {
         return;
     }
     for (int row = 0; row < rectangle.height; ++row) {
-        draw_spaces(rectangle.y + row, rectangle.x, rectangle.width,
-                    "\033[47;30m");
+        draw_spaces(rectangle.y + row, rectangle.x, rectangle.width, fill_style);
     }
 
     cursor_to(rectangle.y, rectangle.x);
@@ -855,25 +866,34 @@ static void draw_context_menu(Ui *ui)
     };
     Rect rectangle = ui->context_menu_rect;
 
-    draw_popup_frame(rectangle);
+    draw_popup_frame(rectangle, 1);
     for (size_t i = 0; i < CONTEXT_MENU_OPTION_COUNT; ++i) {
         int selected = ui->context_menu_selected == (int)i;
+        const char *style = selected ? "\033[37;40m" : "\033[30;47m";
+        int row = rectangle.y + 1 + (int)i;
 
-        if (selected) {
-            fputs("\033[7m", stdout);
-        }
-        draw_text(rectangle.y + 1 + (int)i, rectangle.x + 2, labels[i],
-                  rectangle.width - 4);
-        if (selected) {
-            fputs("\033[0m", stdout);
-        }
+        draw_spaces(row, rectangle.x + 1, rectangle.width - 2, style);
+        fputs(style, stdout);
+        draw_text(row, rectangle.x + 2, labels[i], rectangle.width - 4);
+        fputs("\033[0m", stdout);
     }
 }
 
 static void draw_detail_line(Rect dialog, int row, const char *text)
 {
     if (row > dialog.y && row < dialog.y + dialog.height - 1) {
+        fputs("\033[30;47m", stdout);
         draw_text(row, dialog.x + 1, text, dialog.width - 2);
+        fputs("\033[0m", stdout);
+    }
+}
+
+static void draw_detail_title(Rect dialog, int row, const char *text)
+{
+    if (row > dialog.y && row < dialog.y + dialog.height - 1) {
+        fputs("\033[1;30;47m", stdout);
+        draw_text(row, dialog.x + 1, text, dialog.width - 2);
+        fputs("\033[0m", stdout);
     }
 }
 
@@ -909,9 +929,11 @@ static void draw_details_dialog(Ui *ui)
         .width = width,
         .height = height,
     };
-    draw_popup_frame(dialog);
+    draw_popup_frame(dialog, 1);
     row = dialog.y + 1;
-    draw_detail_line(dialog, row++, "Details");
+    draw_detail_title(dialog, row++, "Details");
+    /* Keep the title visually separate from the metadata. */
+    ++row;
     snprintf(line, sizeof(line), "Name: %s", node->name);
     draw_detail_line(dialog, row++, line);
     snprintf(line, sizeof(line), "Path: %s", node->path);
@@ -1060,6 +1082,8 @@ static int entry_at(Ui *ui, int x, int y, size_t *index)
     return 0;
 }
 
+static void view_file(Ui *ui, const Node *node);
+
 static void open_selected(Ui *ui)
 {
     if (ui->selected < ui->current->child_count) {
@@ -1068,6 +1092,8 @@ static void open_selected(Ui *ui)
             ui->current = child;
             ui->selected = 0;
             ui->list_scroll = 0;
+        } else if (child->type == NODE_FILE) {
+            view_file(ui, child);
         }
     }
 }
@@ -1212,6 +1238,82 @@ static void set_notice(Ui *ui, const char *text)
     }
     memcpy(ui->notice, text, length);
     ui->notice[length] = '\0';
+    ui->notice_expires = 0;
+}
+
+static void set_timed_notice(Ui *ui, const char *text, int duration_ms)
+{
+    set_notice(ui, text);
+    ui->notice_expires = monotonic_milliseconds() + duration_ms;
+}
+
+static int graphical_session(void)
+{
+    const char *display = getenv("DISPLAY");
+    const char *wayland = getenv("WAYLAND_DISPLAY");
+
+    return (display != NULL && display[0] != '\0') ||
+           (wayland != NULL && wayland[0] != '\0');
+}
+
+static int launch_viewer(const char *path)
+{
+    pid_t intermediate = fork();
+    int status;
+    pid_t waited;
+
+    if (intermediate < 0) {
+        return -1;
+    }
+    if (intermediate == 0) {
+        pid_t viewer = fork();
+        int null_fd;
+
+        if (viewer < 0) {
+            _exit(127);
+        }
+        if (viewer > 0) {
+            _exit(0);
+        }
+        (void)setsid();
+        null_fd = open("/dev/null", O_RDWR);
+        if (null_fd >= 0) {
+            if (dup2(null_fd, STDIN_FILENO) < 0 ||
+                dup2(null_fd, STDOUT_FILENO) < 0 ||
+                dup2(null_fd, STDERR_FILENO) < 0) {
+                _exit(127);
+            }
+            if (null_fd > STDERR_FILENO) {
+                close(null_fd);
+            }
+        }
+        execlp("xdg-open", "xdg-open", path, (char *)NULL);
+        _exit(127);
+    }
+
+    do {
+        waited = waitpid(intermediate, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static void view_file(Ui *ui, const Node *node)
+{
+    if (node == NULL) {
+        return;
+    }
+    if (!graphical_session()) {
+        set_timed_notice(ui, "file can't be viewed in a non-graphical session", 2000);
+        return;
+    }
+    if (launch_viewer(node->path) != 0) {
+        set_timed_notice(ui, "file can't be viewed: could not open viewer", 2000);
+        return;
+    }
+    set_notice(ui, "");
 }
 
 static void append_notice(Ui *ui, const char *text)
@@ -1244,7 +1346,7 @@ static void delete_selected(Ui *ui)
     ui->last_click_valid = 0;
     if (node == NULL || ui->current == NULL || index >= ui->current->child_count ||
         ui->current->children[index] != node) {
-        snprintf(ui->notice, sizeof(ui->notice), "delete cancelled: entry is no longer selected");
+        set_notice(ui, "delete cancelled: entry is no longer selected");
         return;
     }
 
@@ -1302,7 +1404,7 @@ static void request_delete(Ui *ui, size_t index)
     ui->context_menu_open = 0;
     ui->details_open = 0;
     ui->details_node = NULL;
-    ui->notice[0] = '\0';
+    set_notice(ui, "");
 }
 
 static void show_details(Ui *ui, size_t index)
@@ -1688,11 +1790,36 @@ static Action read_escape_sequence(Input *input)
     return escape_action(final, parameters);
 }
 
-static Input read_input(void)
+static Input read_input_timeout(int timeout_ms)
 {
     Input input = {.action = ACTION_NONE, .x = 0, .y = 0};
     unsigned char byte;
     ssize_t bytes_read;
+
+    if (timeout_ms >= 0) {
+        struct pollfd descriptor;
+        int result;
+
+        descriptor.fd = STDIN_FILENO;
+        descriptor.events = POLLIN;
+        descriptor.revents = 0;
+        do {
+            result = poll(&descriptor, 1, timeout_ms);
+        } while (result < 0 && errno == EINTR &&
+                 !stop_requested && !resize_requested);
+        if (result == 0) {
+            input.action = ACTION_TIMEOUT;
+            return input;
+        }
+        if (result < 0) {
+            if (resize_requested) {
+                input.action = ACTION_RESIZE;
+            } else if (stop_requested) {
+                input.action = ACTION_QUIT;
+            }
+            return input;
+        }
+    }
 
     do {
         bytes_read = read(STDIN_FILENO, &byte, 1);
@@ -1828,7 +1955,7 @@ int ui_run_with_options(Node *root, const ScanOptions *options)
     fputs("\033[?1049h\033[?25l\033[?1000h\033[?1003h\033[?1006h", stdout);
 
     while (running && !stop_requested) {
-        if (needs_render || resize_requested) {
+        if (notice_expired(&ui) || needs_render || resize_requested) {
             if (resize_requested) {
                 close_context_menu(&ui);
                 close_details(&ui);
@@ -1837,7 +1964,25 @@ int ui_run_with_options(Node *root, const ScanOptions *options)
             render(&ui);
             needs_render = 0;
         }
-        Input input = read_input();
+        int input_timeout = -1;
+        if (ui.notice_expires != 0) {
+            int64_t remaining = ui.notice_expires - monotonic_milliseconds();
+
+            if (remaining <= 0) {
+                input_timeout = 0;
+            } else if (remaining > INT_MAX) {
+                input_timeout = INT_MAX;
+            } else {
+                input_timeout = (int)remaining;
+            }
+        }
+        Input input = read_input_timeout(input_timeout);
+        if (input.action == ACTION_TIMEOUT) {
+            if (notice_expired(&ui)) {
+                needs_render = 1;
+            }
+            continue;
+        }
         if (ui.confirm_delete) {
             /* A menu selection is made on mouse press; ignore its release so
              * it cannot cancel the confirmation that was just opened. */
@@ -1852,7 +1997,7 @@ int ui_run_with_options(Node *root, const ScanOptions *options)
             } else {
                 ui.confirm_delete = 0;
                 ui.delete_node = NULL;
-                snprintf(ui.notice, sizeof(ui.notice), "delete cancelled");
+                set_notice(&ui, "delete cancelled");
                 needs_render = 1;
             }
             continue;
@@ -1940,10 +2085,11 @@ int ui_run_with_options(Node *root, const ScanOptions *options)
             if (ui.selected < ui.current->child_count) {
                 request_delete(&ui, ui.selected);
             } else {
-                snprintf(ui.notice, sizeof(ui.notice), "no entry selected");
+                set_notice(&ui, "no entry selected");
             }
             needs_render = 1;
             break;
+        case ACTION_TIMEOUT:
         case ACTION_YES:
         case ACTION_NONE:
             break;

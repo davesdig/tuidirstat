@@ -25,7 +25,7 @@ CLICK_CONTEXT_DETAILS = b"\x1b[<0;4;6M\x1b[<0;4;6m"
 
 class Session:
     def __init__(self, root, rows=24, columns=80, no_directory=False,
-                 include_virtual=False, quiet=False):
+                 include_virtual=False, quiet=False, env=None):
         self.master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ,
                     struct.pack("HHHH", rows, columns, 0, 0))
@@ -40,7 +40,8 @@ class Session:
         else:
             command.append(root)
         self.process = subprocess.Popen(
-            command, stdin=slave, stdout=slave, stderr=slave, close_fds=True, cwd=cwd)
+            command, stdin=slave, stdout=slave, stderr=slave, close_fds=True,
+            cwd=cwd, env=env)
         os.close(slave)
         self.output = bytearray()
 
@@ -363,6 +364,78 @@ def test_navigation_and_mouse():
             session.close()
 
 
+def test_file_double_click_headless():
+    with tempfile.TemporaryDirectory(prefix="tuidirstat-ui-view-headless-") as root:
+        entry = os.path.join(root, "file")
+        write_file(entry, 10)
+        env = os.environ.copy()
+        env.pop("DISPLAY", None)
+        env.pop("WAYLAND_DISPLAY", None)
+        session = Session(root, env=env)
+        try:
+            session.wait_for(b"Legend:")
+            marked = session.mark()
+            session.send(CLICK_FIRST_ROW + CLICK_FIRST_ROW)
+            session.wait_for(b"can't be viewed", marked)
+            assert b"non-graphical session" in session.output[marked:]
+            assert os.path.exists(entry)
+
+            marked = session.mark()
+            time.sleep(2.2)
+            session.drain(0.2)
+            assert b"can't be viewed" not in session.output[marked:]
+        finally:
+            session.close()
+
+
+def test_file_double_click_graphical():
+    with tempfile.TemporaryDirectory(prefix="tuidirstat-ui-view-graphical-") as root, \
+            tempfile.TemporaryDirectory(prefix="tuidirstat-ui-view-bin-") as tools:
+        entry = os.path.join(root, "file")
+        write_file(entry, 10)
+        marker = os.path.join(tools, "opened")
+        opener = os.path.join(tools, "xdg-open")
+        with open(opener, "w") as stream:
+            stream.write("#!/bin/sh\nprintf '%s' \"$1\" > \"$TUIDIRSTAT_TEST_MARKER\"\n")
+        os.chmod(opener, 0o755)
+        env = os.environ.copy()
+        env["DISPLAY"] = ":99"
+        env.pop("WAYLAND_DISPLAY", None)
+        env["TUIDIRSTAT_TEST_MARKER"] = marker
+        env["PATH"] = tools + os.pathsep + env.get("PATH", "")
+        session = Session(root, env=env)
+        try:
+            session.wait_for(b"Legend:")
+            marked = session.mark()
+            session.send(CLICK_FIRST_ROW + CLICK_FIRST_ROW)
+            deadline = time.time() + 3
+            while not os.path.exists(marker) and time.time() < deadline:
+                session.drain(0.05)
+            assert os.path.exists(marker)
+            with open(marker) as stream:
+                assert stream.read() == entry
+            assert b"can't be viewed" not in session.output[marked:]
+        finally:
+            session.close()
+
+
+def test_treemap_unicode_borders():
+    with tempfile.TemporaryDirectory(prefix="tuidirstat-ui-borders-") as root:
+        directory = os.path.join(root, "dir")
+        os.mkdir(directory)
+        write_file(os.path.join(directory, "nested"), 100)
+        write_file(os.path.join(root, "file"), 100)
+        session = Session(root)
+        try:
+            session.wait_for(b"Legend:")
+            session.drain(0.1)
+            output = bytes(session.output)
+            for character in "┌─┐│└┘":
+                assert character.encode() in output
+        finally:
+            session.close()
+
+
 def test_home_end_sequences():
     with tempfile.TemporaryDirectory(prefix="tuidirstat-ui-home-") as root:
         for name, size in (("a", 100), ("z", 1)):
@@ -481,6 +554,12 @@ def test_context_menu():
             assert "┌".encode() in session.output[marked:]
             assert "─".encode() in session.output[marked:]
             assert "┘".encode() in session.output[marked:]
+            menu_output = bytes(session.output[marked:])
+            menu_render = menu_output[menu_output.rfind(b"\x1b[H\x1b[2J"):]
+            assert re.search(
+                rb"\x1b\[37;40m\x1b\[\d+;\d+HDelete", menu_render)
+            assert re.search(
+                rb"\x1b\[30;47m\x1b\[\d+;\d+HDetails", menu_render)
             assert os.path.exists(entry)
 
             marked = session.mark()
@@ -488,6 +567,18 @@ def test_context_menu():
             session.wait_for(b"Path:", marked)
             session.wait_for(b"Type: Regular file", marked)
             assert os.fsencode(entry) in session.output[marked:]
+            details_output = bytes(session.output[marked:])
+            details_render = details_output[details_output.rfind(b"\x1b[H\x1b[2J"):]
+            title = re.search(rb"\x1b\[(\d+);\d+HDetails", details_render)
+            name = re.search(rb"\x1b\[(\d+);\d+HName:", details_render)
+            assert title is not None and name is not None
+            assert int(name.group(1)) - int(title.group(1)) == 2
+            assert b"\x1b[47;30m" in details_render
+            details_text = details_render[title.end():]
+            assert b"\x1b[30;47m" in details_text
+            assert b"\x1b[40m" not in details_text
+            assert re.search(
+                rb"\x1b\[1;30;47m\x1b\[\d+;\d+HDetails", details_render)
             marked = session.mark()
             session.send(b"\r")
             session.wait_for(b"q quit", marked)
@@ -671,6 +762,9 @@ def main():
     test_virtual_filesystem_notice()
     test_quiet_option()
     test_navigation_and_mouse()
+    test_file_double_click_headless()
+    test_file_double_click_graphical()
+    test_treemap_unicode_borders()
     test_home_end_sequences()
     test_unreadable_directory()
     test_delete_confirmation()

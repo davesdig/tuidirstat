@@ -1,10 +1,13 @@
 # tuidirstat
 
+![TUIDirStat logo](tuidirstat-logo-readme.png)
+
 `tuidirstat` is a Linux terminal UI for exploring the apparent sizes of files
 and directories. It scans one directory tree and shows the entries at the
 current level in both a WinDirStat-style treemap and a synchronized list.
-Directory rectangles have cyan `=` borders, file rectangles have green `-`
-borders, and the selected rectangle has a white border. The list header includes
+Directory rectangles have cyan continuous Unicode box-drawing borders, file
+rectangles have green continuous Unicode box-drawing borders, and the selected
+rectangle has a white border. The list header includes
 a color legend: blue directories, a green/yellow/cyan/magenta regular-file color
 cycle, magenta links, yellow incomplete/other entries, red errors, and white
 selection. The file colors are for visual distinction, not separate file
@@ -99,11 +102,11 @@ open folders, and the wheel moves the selection.
 | Up/Down or `k`/`j` | Move the selection |
 | Home/End or `g`/`G` | Jump to the first/last entry |
 | Page Up/Page Down or `b`/`f` | Move by one visible list page |
-| Enter, Right, or `l` | Open the selected directory |
+| Enter, Right, or `l` | Open the selected directory or view the selected file |
 | `d` or Delete | Request deletion of the selected file or directory |
 | Backspace, Left, or `h` | Go to the parent directory |
 | Mouse click | Select an entry in the list or treemap |
-| Mouse double-click | Select and open a directory |
+| Mouse double-click | Select and open a directory or view a file |
 | Mouse right-click | Open the entry context menu (Delete or Details) |
 | Mouse hover over legend | Show a description of that legend item |
 | Mouse wheel | Move the selection through the list |
@@ -113,6 +116,10 @@ open folders, and the wheel moves the selection.
 The list and treemap always use the same selected entry. Returning to a parent
 directory selects the directory that was just left. Terminal resizing redraws
 the interface.
+
+Double-clicking a regular file in a graphical session opens it with the standard
+system viewer through `xdg-open`. In a non-graphical session, the status line
+reports that the file cannot be viewed for two seconds.
 
 Right-click a treemap block or list row to select that entry and open a context
 menu. Choose **Delete** or **Details** with the mouse, or use the arrow keys and
