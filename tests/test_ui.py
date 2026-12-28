@@ -986,6 +986,20 @@ def test_json_and_verbose_options():
         assert b"--pretty requires --json" in result.stderr
 
 
+def test_command_line_help():
+    for option in ("-h", "--help"):
+        result = subprocess.run([BINARY, option], check=True,
+                                capture_output=True, text=True)
+        assert result.stderr == ""
+        assert result.stdout.startswith("Usage: ")
+        assert "\nOptions:\n" in result.stdout
+        assert "\nOutput files:\n" in result.stdout
+        assert "\nExamples:\n" in result.stdout
+        assert "-h, --help" in result.stdout
+        assert "-o, --output[=file]" in result.stdout
+        assert "-j, --json[=file]" in result.stdout
+
+
 def test_version_option():
     for option in ("-V", "--version"):
         result = subprocess.run([BINARY, option], check=True,
@@ -995,6 +1009,7 @@ def test_version_option():
 
 
 def main():
+    test_command_line_help()
     test_version_option()
     test_help_dialog()
     test_picker_keyboard()

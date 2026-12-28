@@ -22,23 +22,47 @@ typedef struct {
     Splash splash;
 } ProgressDisplay;
 
+static void print_usage_option(FILE *stream, const char *option,
+                               const char *description)
+{
+    fprintf(stream, "  %-24s %s\n", option, description);
+}
+
 static void print_usage(FILE *stream, const char *program)
 {
-    fprintf(stream, "Usage: %s [-a] [-q] [-H] [-v] [-p] [-V] [-o [file]] [-j [file]] [--depth N] [--] [directory]\n", program);
-    fprintf(stream, "Scan directory and display a WinDirStat-style terminal treemap.\n");
-    fprintf(stream, "-a Include virtual filesystem directories such as proc and sysfs.\n");
-    fprintf(stream, "-q, --quiet Skip the splash screen; requires a root directory.\n");
-    fprintf(stream, "-H, --human-readable Use human-readable sizes with -o.\n");
-    fprintf(stream, "-v, --verbose Show details-dialog metadata; implies output mode.\n");
-    fprintf(stream, "-p, --pretty Pretty-print JSON; implies --json.\n");
-    fprintf(stream, "-o, --output[=file] Write root-level results as text; implies quiet.\n");
-    fprintf(stream, "    Without a file, write to stdout. Use -o file directory or\n");
-    fprintf(stream, "    --output=file directory to select a file explicitly.\n");
-    fprintf(stream, "-j, --json[=file] Write a JSON tree; implies quiet.\n");
-    fprintf(stream, "    Use --depth N to select JSON depth (default: 1; 0 is root only).\n");
-    fprintf(stream, "-d, --depth N Set the JSON output depth.\n");
-    fprintf(stream, "-V, --version Print version information.\n");
-    fprintf(stream, "With no directory and no output option, open the picker.\n");
+    fprintf(stream, "Usage: %s [options] [directory]\n\n", program);
+    fprintf(stream, "Scan a directory and display a WinDirStat-style terminal treemap.\n");
+    fprintf(stream, "With no directory and no output option, open the picker.\n\n");
+    fprintf(stream, "Options:\n");
+    print_usage_option(stream, "-a",
+                       "Include virtual filesystems such as proc and sysfs.");
+    print_usage_option(stream, "-q, --quiet",
+                       "Skip the splash screen; requires a directory.");
+    print_usage_option(stream, "-H, --human-readable",
+                       "Use human-readable sizes with -o.");
+    print_usage_option(stream, "-v, --verbose",
+                       "Show details metadata; implies output mode.");
+    print_usage_option(stream, "-p, --pretty",
+                       "Pretty-print JSON; implies --json.");
+    print_usage_option(stream, "-o, --output[=file]",
+                       "Write root-level text results; implies quiet.");
+    print_usage_option(stream, "-j, --json[=file]",
+                       "Write a JSON tree; implies quiet.");
+    print_usage_option(stream, "-d, --depth N",
+                       "Set JSON depth (default 1; 0 is root only).");
+    print_usage_option(stream, "-V, --version", "Print version information.");
+    print_usage_option(stream, "-h, --help", "Show this help.");
+    fprintf(stream, "\nOutput files:\n");
+    fprintf(stream, "  Without a filename, -o and -j write to stdout.\n");
+    fprintf(stream, "  Use -o file directory or -j file directory to select a file.\n");
+    fprintf(stream, "  Attached forms: --output=file and --json=file.\n");
+    fprintf(stream, "  Use - as the filename for stdout explicitly.\n\n");
+    fprintf(stream, "Examples:\n");
+    fprintf(stream, "  %s /path\n", program);
+    fprintf(stream, "  %s -o /path | head\n", program);
+    fprintf(stream, "  %s --json --depth 2 /path\n", program);
+    fprintf(stream, "  %s --pretty --verbose /path\n", program);
+    fprintf(stream, "\nUse -- before a directory name beginning with '-'.\n");
 }
 
 typedef struct {
