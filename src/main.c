@@ -1,5 +1,7 @@
 #include "scan.h"
 #include "ui.h"
+#include "picker.h"
+#include "splash.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -7,40 +9,43 @@
 
 typedef struct {
     const char *directory;
+    size_t entries;
+    size_t directories;
+    size_t total_entries;
+    size_t animation_step;
+    int counting;
+    Splash splash;
 } ProgressDisplay;
 
 static void print_usage(FILE *stream, const char *program)
 {
     fprintf(stream, "Usage: %s [--] [directory]\n", program);
     fprintf(stream, "Scan directory and display a WinDirStat-style terminal treemap.\n");
+    fprintf(stream, "With no directory, open an interactive folder picker.\n");
 }
 
-static void show_scan_progress(size_t entries, size_t directories, void *user_data)
+static void show_scan_progress(size_t entries, size_t directories,
+                               const char *current_directory, void *user_data)
 {
-    const ProgressDisplay *display = user_data;
-    const unsigned char *cursor;
+    ProgressDisplay *display = user_data;
 
     if (display == NULL || display->directory == NULL) {
         return;
     }
-    fputs("\rScanning: ", stderr);
-    cursor = (const unsigned char *)display->directory;
-    while (*cursor != '\0') {
-        unsigned char byte = *cursor++;
-        if (byte < 32 || byte == 127) {
-            fputc('?', stderr);
-        } else {
-            fputc(byte, stderr);
-        }
-    }
-    fprintf(stderr, " | %zu entries | %zu directories \033[K", entries, directories);
-    fflush(stderr);
+    display->entries = entries;
+    display->directories = directories;
+    splash_update(&display->splash, current_directory, entries, directories,
+                  display->counting, display->total_entries,
+                  display->animation_step);
+    ++display->animation_step;
 }
 
 int main(int argc, char **argv)
 {
-    const char *path = ".";
+    const char *path = NULL;
+    char picked_path[PICKER_PATH_MAX];
     char error[256];
+    Node *count_tree;
     Node *root;
     int result;
     ProgressDisplay progress_display;
@@ -50,27 +55,69 @@ int main(int argc, char **argv)
         print_usage(stdout, argv[0]);
         return 0;
     }
-    if (argc == 2 && strcmp(argv[1], "--") != 0) {
+    if (argc == 1 || (argc == 2 && strcmp(argv[1], "--") == 0)) {
+        int pick_result = picker_run(picked_path, sizeof(picked_path), error, sizeof(error));
+
+        if (pick_result == 1) {
+            return 0;
+        }
+        if (pick_result != 0) {
+            fprintf(stderr, "tuidirstat: %s\n", error);
+            return 1;
+        }
+        path = picked_path;
+    } else if (argc == 2) {
         path = argv[1];
     } else if (argc == 3 && strcmp(argv[1], "--") == 0) {
         path = argv[2];
-    } else if (argc != 1 && argc != 2) {
+    } else {
         print_usage(stderr, argv[0]);
         return 2;
     }
 
+    memset(&progress_display, 0, sizeof(progress_display));
     progress_display.directory = path;
+    progress_display.counting = 1;
     progress_terminal = isatty(STDERR_FILENO);
-    if (!progress_terminal) {
-        fprintf(stderr, "Scanning: %s\n", path);
-    }
-    root = scan_directory_with_progress(path,
-                                        error,
-                                        sizeof(error),
-                                        progress_terminal ? show_scan_progress : NULL,
-                                        &progress_display);
     if (progress_terminal) {
-        fputc('\n', stderr);
+        splash_start(&progress_display.splash, path);
+    } else {
+        fprintf(stderr, "Scanning: %s\nCounting entries...\n", path);
+    }
+
+    /* The first pass establishes a denominator for a real percentage. */
+    count_tree = scan_directory_with_progress_ex(path,
+                                                  error,
+                                                  sizeof(error),
+                                                  show_scan_progress,
+                                                  &progress_display);
+    if (count_tree == NULL) {
+        if (progress_terminal) {
+            splash_abort(&progress_display.splash);
+        }
+        fprintf(stderr, "%s: %s\n", path, error);
+        return 1;
+    }
+    progress_display.total_entries = progress_display.entries;
+    node_free(count_tree);
+
+    progress_display.counting = 0;
+    progress_display.animation_step = 0;
+    if (!progress_terminal) {
+        fprintf(stderr, "Scanning: %s (%zu entries)\n", path, progress_display.total_entries);
+    }
+    root = scan_directory_with_progress_ex(path,
+                                            error,
+                                            sizeof(error),
+                                            show_scan_progress,
+                                            &progress_display);
+    if (progress_terminal) {
+        if (root != NULL) {
+            splash_complete(&progress_display.splash, path,
+                            progress_display.entries, progress_display.directories);
+        } else {
+            splash_abort(&progress_display.splash);
+        }
     }
     if (root == NULL) {
         fprintf(stderr, "%s: %s\n", path, error);

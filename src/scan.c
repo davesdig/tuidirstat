@@ -28,7 +28,9 @@ typedef struct {
 
 typedef struct {
     ScanProgressCallback callback;
+    ScanProgressCallbackEx detailed_callback;
     void *user_data;
+    const char *current_directory;
     size_t entries;
     size_t directories;
     struct timespec last_update;
@@ -146,29 +148,41 @@ static void progress_emit(ScanProgress *progress)
 {
     struct timespec now;
 
-    if (progress == NULL || progress->callback == NULL) {
+    if (progress == NULL ||
+        (progress->callback == NULL && progress->detailed_callback == NULL)) {
         return;
     }
-    progress->callback(progress->entries, progress->directories, progress->user_data);
+    if (progress->detailed_callback != NULL) {
+        progress->detailed_callback(progress->entries,
+                                    progress->directories,
+                                    progress->current_directory,
+                                    progress->user_data);
+    } else {
+        progress->callback(progress->entries, progress->directories, progress->user_data);
+    }
     if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
         progress->last_update = now;
     }
 }
 
-static void progress_visit(ScanProgress *progress, int is_directory)
+static void progress_visit(ScanProgress *progress, int is_directory,
+                           const char *current_directory)
 {
     struct timespec now;
 
     if (progress == NULL) {
         return;
     }
+    progress->current_directory = current_directory;
     ++progress->entries;
     if (is_directory) {
         ++progress->directories;
     }
-    if (progress->callback == NULL) {
+    if (progress->callback == NULL && progress->detailed_callback == NULL) {
         return;
     }
+    /* Detailed directory updates use the same 100 ms cadence as count updates.
+     * Do not force a redraw for every directory transition. */
     if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
         if (progress->entries % 64 == 0) {
             progress_emit(progress);
@@ -310,15 +324,20 @@ static Node *scan_node(const char *path,
 
     if (fstatat(lookup_fd, lookup_name, &status, AT_SYMLINK_NOFOLLOW) != 0) {
         int saved_errno = errno;
-        progress_visit(progress, 0);
+        progress_visit(progress, 0, parent != NULL ? parent->path : path);
         close_owned_lookup(lookup_fd, owns_lookup_fd);
         mark_scan_error(node, saved_errno);
         return node;
     }
-    progress_visit(progress, S_ISDIR(status.st_mode));
+    progress_visit(progress,
+                   S_ISDIR(status.st_mode),
+                   S_ISDIR(status.st_mode) ? path :
+                       (parent != NULL ? parent->path : path));
 
     node->dev = status.st_dev;
     node->ino = status.st_ino;
+    node->modification_time = status.st_mtime;
+    node->modification_time_valid = 1;
 
     if (!S_ISDIR(status.st_mode)) {
         close_owned_lookup(lookup_fd, owns_lookup_fd);
@@ -580,21 +599,48 @@ static Node *scan_directory_impl(const char *path,
     return root;
 }
 
+static Node *scan_directory_with_callbacks(const char *path,
+                                           char *error,
+                                           size_t error_size,
+                                           ScanProgressCallback callback,
+                                           ScanProgressCallbackEx detailed_callback,
+                                           void *user_data)
+{
+    ScanProgress progress;
+    Node *root;
+
+    memset(&progress, 0, sizeof(progress));
+    progress.callback = callback;
+    progress.detailed_callback = detailed_callback;
+    progress.user_data = user_data;
+    progress.current_directory = path;
+    progress_emit(&progress);
+    root = scan_directory_impl(path, error, error_size, &progress);
+    /* The scanner owns its normalized path and node paths. Use the caller's
+     * path for the final notification so the detailed path is always valid. */
+    progress.current_directory = path;
+    progress_emit(&progress);
+    return root;
+}
+
 Node *scan_directory_with_progress(const char *path,
                                    char *error,
                                    size_t error_size,
                                    ScanProgressCallback callback,
                                    void *user_data)
 {
-    ScanProgress progress;
+    return scan_directory_with_callbacks(path, error, error_size,
+                                         callback, NULL, user_data);
+}
 
-    memset(&progress, 0, sizeof(progress));
-    progress.callback = callback;
-    progress.user_data = user_data;
-    progress_emit(&progress);
-    Node *root = scan_directory_impl(path, error, error_size, &progress);
-    progress_emit(&progress);
-    return root;
+Node *scan_directory_with_progress_ex(const char *path,
+                                      char *error,
+                                      size_t error_size,
+                                      ScanProgressCallbackEx callback,
+                                      void *user_data)
+{
+    return scan_directory_with_callbacks(path, error, error_size,
+                                         NULL, callback, user_data);
 }
 
 Node *scan_directory(const char *path, char *error, size_t error_size)

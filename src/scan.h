@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
+#include <time.h>
 
 typedef enum {
     NODE_FILE,
@@ -20,6 +21,8 @@ typedef struct Node {
     dev_t dev;
     ino_t ino;
     uint64_t total_size;
+    time_t modification_time;
+    int modification_time_valid;
     int scan_error;
     /* A descendant could not be read, or a size total overflowed. */
     int size_incomplete;
@@ -41,6 +44,10 @@ typedef enum {
 typedef void (*ScanProgressCallback)(size_t entries_scanned,
                                      size_t directories_scanned,
                                      void *user_data);
+typedef void (*ScanProgressCallbackEx)(size_t entries_scanned,
+                                       size_t directories_scanned,
+                                       const char *current_directory,
+                                       void *user_data);
 
 Node *scan_directory(const char *path, char *error, size_t error_size);
 /* Scan with periodic progress notifications. The callback is invoked initially,
@@ -50,6 +57,13 @@ Node *scan_directory_with_progress(const char *path,
                                    size_t error_size,
                                    ScanProgressCallback callback,
                                    void *user_data);
+/* Detailed progress variant. current_directory is valid for the duration of
+ * the callback and identifies the directory currently being visited. */
+Node *scan_directory_with_progress_ex(const char *path,
+                                      char *error,
+                                      size_t error_size,
+                                      ScanProgressCallbackEx callback,
+                                      void *user_data);
 void node_free(Node *node);
 /* Sort a directory tree iteratively. Returns 0 on success and -1 on allocation
  * failure. */

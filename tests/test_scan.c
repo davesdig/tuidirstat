@@ -33,6 +33,15 @@ static int make_file(const char *path, off_t size)
     return close(fd);
 }
 
+static int set_modification_time(const char *path, time_t value)
+{
+    struct timespec times[2];
+
+    times[0] = (struct timespec){.tv_sec = value, .tv_nsec = 0};
+    times[1] = times[0];
+    return utimensat(AT_FDCWD, path, times, 0);
+}
+
 static Node *find_child(Node *directory, const char *name)
 {
     for (size_t i = 0; i < directory->child_count; ++i) {
@@ -65,6 +74,11 @@ typedef struct {
     size_t directories;
 } ProgressCapture;
 
+typedef struct {
+    size_t calls;
+    int saw_current_directory;
+} DetailedProgressCapture;
+
 static void capture_progress(size_t entries, size_t directories, void *user_data)
 {
     ProgressCapture *capture = user_data;
@@ -72,6 +86,19 @@ static void capture_progress(size_t entries, size_t directories, void *user_data
     ++capture->calls;
     capture->entries = entries;
     capture->directories = directories;
+}
+
+static void capture_detailed_progress(size_t entries, size_t directories,
+                                      const char *current_directory, void *user_data)
+{
+    DetailedProgressCapture *capture = user_data;
+
+    (void)entries;
+    (void)directories;
+    ++capture->calls;
+    if (current_directory != NULL && current_directory[0] != '\0') {
+        capture->saw_current_directory = 1;
+    }
 }
 
 int main(void)
@@ -95,10 +122,13 @@ int main(void)
 
     CHECK(snprintf(path, sizeof(path), "%s/a", root) > 0);
     CHECK(make_file(path, 3) == 0);
+    CHECK(set_modification_time(path, (time_t)1600000000) == 0);
     CHECK(snprintf(path, sizeof(path), "%s/.hidden", root) > 0);
     CHECK(make_file(path, 5) == 0);
     CHECK(snprintf(path, sizeof(path), "%s/sub/b", root) > 0);
     CHECK(make_file(path, 7) == 0);
+    CHECK(snprintf(path, sizeof(path), "%s/sub", root) > 0);
+    CHECK(set_modification_time(path, (time_t)1600000001) == 0);
     CHECK(snprintf(path, sizeof(path), "%s/sparse", root) > 0);
     CHECK(make_file(path, 1024 * 1024) == 0);
     CHECK(snprintf(path, sizeof(path), "%s/link", root) > 0);
@@ -129,7 +159,14 @@ int main(void)
     node = find_child(tree, "sub");
     CHECK(node != NULL && node->type == NODE_DIRECTORY);
     CHECK(node->child_count == 1 && node->total_size == 7);
+    CHECK(node->modification_time_valid == 1);
+    CHECK(node->modification_time == (time_t)1600000001);
     CHECK(find_child(node, "b")->total_size == 7);
+
+    node = find_child(tree, "a");
+    CHECK(node != NULL && node->type == NODE_FILE);
+    CHECK(node->modification_time_valid == 1);
+    CHECK(node->modification_time == (time_t)1600000000);
 
     node = find_child(tree, "sparse");
     CHECK(node != NULL && node->type == NODE_FILE);
@@ -166,6 +203,21 @@ int main(void)
         node_free(detached);
     }
     node_free(tree);
+
+    {
+        DetailedProgressCapture detailed = {0};
+
+        CHECK(snprintf(path, sizeof(path), "%s/", root) > 0);
+        tree = scan_directory_with_progress_ex(path,
+                                                error,
+                                                sizeof(error),
+                                                capture_detailed_progress,
+                                                &detailed);
+        CHECK(tree != NULL);
+        CHECK(detailed.calls >= 2);
+        CHECK(detailed.saw_current_directory == 1);
+        node_free(tree);
+    }
 
     CHECK(snprintf(path, sizeof(path), "%s/a", root) > 0);
     CHECK(scan_directory(path, error, sizeof(error)) == NULL);

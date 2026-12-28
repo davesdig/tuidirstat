@@ -4,7 +4,9 @@
 import fcntl
 import os
 import pty
+import re
 import select
+import signal
 import struct
 import subprocess
 import sys
@@ -17,12 +19,18 @@ CLICK_FIRST_ROW = b"\x1b[<0;1;13M\x1b[<0;1;13m"
 
 
 class Session:
-    def __init__(self, root, rows=24, columns=80):
+    def __init__(self, root, rows=24, columns=80, no_directory=False):
         self.master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ,
                     struct.pack("HHHH", rows, columns, 0, 0))
+        command = [BINARY]
+        cwd = None
+        if no_directory:
+            cwd = root
+        else:
+            command.append(root)
         self.process = subprocess.Popen(
-            [BINARY, root], stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+            command, stdin=slave, stdout=slave, stderr=slave, close_fds=True, cwd=cwd)
         os.close(slave)
         self.output = bytearray()
 
@@ -58,7 +66,8 @@ class Session:
 
     def close(self):
         if self.process.poll() is None:
-            self.send(b"q")
+            # Ctrl-C works in both the picker and the main interface.
+            self.send(b"\x03")
             self.process.wait(timeout=3)
         self.drain(0.1)
         os.close(self.master)
@@ -70,6 +79,151 @@ def write_file(path, size):
         stream.truncate(size)
 
 
+def test_picker_keyboard():
+    with tempfile.TemporaryDirectory(prefix="tuidirstat-picker-keyboard-") as root:
+        alpha = os.path.join(root, "alpha")
+        os.mkdir(alpha)
+        os.mkdir(os.path.join(root, "beta"))
+        write_file(os.path.join(alpha, "nested"), 1)
+        session = Session(root, no_directory=True)
+        try:
+            session.wait_for(b"choose root directory")
+            session.drain(0.2)
+            assert b"alpha" in session.output
+            assert b"beta" in session.output
+            marked = session.mark()
+            session.send(b"\x1b[B\x1b[C")
+            session.wait_for(os.fsencode(alpha), marked)
+            marked = session.mark()
+            session.send(b"\r")
+            session.wait_for(b"Total:", marked)
+            assert os.fsencode(alpha) in session.output[marked:]
+        finally:
+            session.close()
+
+
+def test_picker_completion():
+    with tempfile.TemporaryDirectory(prefix="tuidirstat-picker-completion-") as root:
+        for name in ("alpha", "alpine", "beta"):
+            os.mkdir(os.path.join(root, name))
+        beta = os.path.join(root, "beta")
+        session = Session(root, no_directory=True)
+        try:
+            session.wait_for(b"choose root directory")
+            session.drain(0.2)
+            marked = session.mark()
+            session.send(b":bet\t")
+            session.wait_for(b"beta/", marked)
+            marked = session.mark()
+            session.send(b"\r")
+            session.wait_for(b"Total:", marked)
+            assert os.fsencode(beta) in session.output[marked:]
+        finally:
+            session.close()
+
+
+def test_picker_mouse():
+    with tempfile.TemporaryDirectory(prefix="tuidirstat-picker-mouse-") as root:
+        alpha = os.path.join(root, "alpha")
+        os.mkdir(alpha)
+        os.mkdir(os.path.join(root, "beta"))
+        session = Session(root, no_directory=True)
+        try:
+            session.wait_for(b"choose root directory")
+            session.drain(0.2)
+            click_alpha = b"\x1b[<0;3;6M\x1b[<0;3;6m"
+            marked = session.mark()
+            session.send(click_alpha + click_alpha)
+            session.wait_for(os.fsencode(alpha), marked)
+            marked = session.mark()
+            session.send(b"\x1b[<0;2;23M\x1b[<0;2;23m")
+            session.wait_for(b"Total:", marked)
+            assert os.fsencode(alpha) in session.output[marked:]
+        finally:
+            session.close()
+
+
+def test_scan_ctrl_c_after_picker():
+    with tempfile.TemporaryDirectory(prefix="tuidirstat-scan-interrupt-") as root:
+        # Use a large tree so the initial scan notification arrives during scanning.
+        source = os.path.join(root, "source")
+        write_file(source, 0)
+        for index in range(12000):
+            os.link(source, os.path.join(root, "f%05d" % index))
+        pid, master = pty.fork()
+        if pid == 0:
+            os.chdir(root)
+            os.execv(BINARY, [BINARY])
+        output = bytearray()
+        reaped = False
+
+        def read_until(needle):
+            deadline = time.time() + 5
+            while needle not in output:
+                if time.time() >= deadline:
+                    raise AssertionError("missing %r in terminal output" % needle)
+                ready, _, _ = select.select([master], [], [], 0.05)
+                if ready:
+                    try:
+                        chunk = os.read(master, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    output.extend(chunk)
+            assert needle in output, bytes(output[-2000:])
+
+        try:
+            read_until(b"choose root directory")
+            output.clear()
+            os.write(master, b"s")
+            read_until(b"Scanning:")
+            os.write(master, b"\x03")
+            deadline = time.time() + 2
+            status = None
+            while time.time() < deadline:
+                done, candidate = os.waitpid(pid, os.WNOHANG)
+                if done:
+                    status = candidate
+                    reaped = True
+                    break
+                time.sleep(0.02)
+            assert status is not None, "Ctrl+C did not terminate the scan"
+            assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGINT
+        finally:
+            if not reaped:
+                try:
+                    done, _ = os.waitpid(pid, os.WNOHANG)
+                    if done:
+                        reaped = True
+                    else:
+                        os.kill(pid, signal.SIGKILL)
+                        os.waitpid(pid, 0)
+                except ChildProcessError:
+                    pass
+            os.close(master)
+
+
+def test_splash_centered():
+    with tempfile.TemporaryDirectory(prefix="tuidirstat-splash-center-") as root:
+        session = Session(root, rows=40, columns=100)
+        try:
+            session.wait_for(b"TUIDirStat")
+            session.drain(0.2)
+            logo_path = os.path.join(os.path.dirname(BINARY), "logo-ascii-color.txt")
+            with open(logo_path, "rb") as stream:
+                logo = stream.read().decode("ascii")
+            lines = [re.sub(r"\x1b\[[0-9;]*m", "", line)
+                     for line in logo.splitlines()]
+            width = max(len(line) for line in lines)
+            row = 4 + (40 - 4 - len(lines)) // 2 + 1
+            column = (100 - width) // 2 + 1
+            expected = ("\x1b[%d;%dH" % (row, column)).encode()
+            assert expected in session.output
+        finally:
+            session.close()
+
+
 def test_navigation_and_mouse():
     with tempfile.TemporaryDirectory(prefix="tuidirstat-ui-") as root:
         os.mkdir(os.path.join(root, "sub"))
@@ -78,10 +232,24 @@ def test_navigation_and_mouse():
         session = Session(root)
         try:
             session.wait_for(b"Scanning: ")
+            session.wait_for(b"TUIDirStat")
+            assert b"\x1b[38;2;" in session.output
+            assert b"Scanning: " + os.fsencode(root) in session.output
             session.wait_for(b"tuidirstat")
             assert os.fsencode(root) in session.output
             assert b" entries | " in session.output
             assert b" directories" in session.output
+            assert b"Counting entries" in session.output
+            assert b"Legend:" in session.output
+            assert b"D=Dir" in session.output
+            assert b"=File colors" in session.output
+            assert b"L=Link" in session.output
+            assert b"~=Incomplete/other" in session.output
+            assert b"!=Error" in session.output
+            assert b"S=Selected" in session.output
+            assert b"0%" in session.output
+            assert b"99%" in session.output
+            assert b"100%" in session.output
             marked = session.mark()
             session.send(b"\r")
             session.wait_for(os.fsencode(os.path.join(root, "sub")), marked)
@@ -148,6 +316,85 @@ def test_unreadable_directory():
             os.chmod(locked, 0o700)
 
 
+def test_delete_confirmation():
+    with tempfile.TemporaryDirectory(prefix="tuidirstat-ui-delete-file-") as root:
+        entry = os.path.join(root, "file")
+        write_file(entry, 10)
+        session = Session(root)
+        try:
+            session.wait_for(b"tuidirstat")
+            marked = session.mark()
+            session.send(b"d")
+            session.wait_for(b"Delete 'file'?", marked)
+            assert os.path.exists(entry)
+            session.send(b"n")
+            session.wait_for(b"delete cancelled", marked)
+            assert os.path.exists(entry)
+
+            marked = session.mark()
+            session.send(b"\x1b[3~")
+            session.wait_for(b"Delete 'file'?", marked)
+            session.send(b"y")
+            session.wait_for(b"deleted 'file'", marked)
+            assert not os.path.exists(entry)
+        finally:
+            session.close()
+
+    with tempfile.TemporaryDirectory(prefix="tuidirstat-ui-delete-dir-") as root:
+        directory = os.path.join(root, "dir")
+        os.mkdir(directory)
+        write_file(os.path.join(directory, "nested"), 20)
+        session = Session(root)
+        try:
+            session.wait_for(b"tuidirstat")
+            marked = session.mark()
+            session.send(b"d")
+            session.wait_for(b"Delete directory 'dir' recursively?", marked)
+            session.send(b"y")
+            session.wait_for(b"deleted 'dir'", marked)
+            assert not os.path.exists(directory)
+        finally:
+            session.close()
+
+    with tempfile.TemporaryDirectory(prefix="tuidirstat-ui-delete-link-") as root:
+        with tempfile.TemporaryDirectory(prefix="tuidirstat-ui-target-") as target_dir:
+            target = os.path.join(target_dir, "target")
+            write_file(target, 30)
+            link = os.path.join(root, "link")
+            os.symlink(target, link)
+            session = Session(root)
+            try:
+                session.wait_for(b"tuidirstat")
+                marked = session.mark()
+                session.send(b"d")
+                session.wait_for(b"Delete 'link'?", marked)
+                session.send(b"y")
+                session.wait_for(b"deleted 'link'", marked)
+                assert not os.path.lexists(link)
+                assert os.path.exists(target)
+            finally:
+                session.close()
+
+
+def test_delete_refresh_after_external_removal():
+    with tempfile.TemporaryDirectory(prefix="tuidirstat-ui-delete-refresh-") as root:
+        entry = os.path.join(root, "file")
+        write_file(entry, 10)
+        session = Session(root)
+        try:
+            session.wait_for(b"tuidirstat")
+            os.unlink(entry)
+            marked = session.mark()
+            session.send(b"d")
+            session.wait_for(b"Delete 'file'?", marked)
+            session.send(b"y")
+            session.wait_for(b"delete failed", marked)
+            session.drain(0.2)
+            assert b"(empty directory)" in session.output[marked:]
+        finally:
+            session.close()
+
+
 def test_stale_mouse_after_resize():
     with tempfile.TemporaryDirectory(prefix="tuidirstat-ui-resize-") as root:
         os.mkdir(os.path.join(root, "sub"))
@@ -182,12 +429,91 @@ def test_filename_sanitization():
             session.close()
 
 
+def test_list_type_color_blocks():
+    with tempfile.TemporaryDirectory(prefix="tuidirstat-ui-type-colors-") as root:
+        os.mkdir(os.path.join(root, "sub"))
+        write_file(os.path.join(root, "sub", "large"), 100)
+        write_file(os.path.join(root, "small"), 1)
+        session = Session(root)
+        try:
+            session.wait_for(b"tuidirstat")
+            session.drain(0.2)
+            # The selected directory keeps the blue directory legend color.
+            assert b"\x1b[0m\x1b[37;44mD\x1b[0m" in session.output
+            # The second entry uses the yellow file color from the legend.
+            assert b"\x1b[0m\x1b[30;43mF\x1b[0m" in session.output
+        finally:
+            session.close()
+
+
+def test_legend_tooltips():
+    with tempfile.TemporaryDirectory(prefix="tuidirstat-ui-legend-") as root:
+        write_file(os.path.join(root, "file"), 1)
+        session = Session(root)
+        try:
+            session.wait_for(b"tuidirstat")
+            session.drain(0.2)
+            assert b"=File colors" in session.output
+            # SGR motion event 35 means hover with no button pressed.
+            for column, description in (
+                (17, b"Yellow file color (cycle position 2)"),
+                (18, b"Cyan file color (cycle position 3)"),
+                (19, b"Magenta file color (cycle position 4)"),
+            ):
+                marked = session.mark()
+                session.send(("\x1b[<35;%d;12M" % column).encode())
+                session.wait_for(description, marked)
+
+            # Moving onto the list clears the tooltip and restores the footer.
+            marked = session.mark()
+            session.send(b"\x1b[<35;1;13M")
+            session.wait_for(b"q quit", marked)
+            session.drain(0.1)
+            assert b"Tooltip:" not in session.output[marked:]
+        finally:
+            session.close()
+
+
+def test_modification_dates():
+    with tempfile.TemporaryDirectory(prefix="tuidirstat-ui-dates-") as root:
+        file_entry = os.path.join(root, "file")
+        directory_entry = os.path.join(root, "sub")
+        write_file(file_entry, 10)
+        os.mkdir(directory_entry)
+        write_file(os.path.join(directory_entry, "nested"), 20)
+        timestamps = (
+            time.mktime((2001, 2, 3, 12, 0, 0, 0, 0, -1)),
+            time.mktime((2002, 3, 4, 12, 0, 0, 0, 0, -1)),
+        )
+        os.utime(file_entry, (timestamps[0], timestamps[0]))
+        os.utime(directory_entry, (timestamps[1], timestamps[1]))
+        session = Session(root)
+        try:
+            session.wait_for(b"tuidirstat")
+            session.drain(0.2)
+            for timestamp, name in zip(timestamps, ("file", "sub")):
+                date = time.strftime("%Y-%m-%d", time.localtime(timestamp))
+                assert (date + "  " + name).encode() in session.output
+        finally:
+            session.close()
+
+
 def main():
+    test_picker_keyboard()
+    test_picker_completion()
+    test_picker_mouse()
+    test_scan_ctrl_c_after_picker()
+    test_splash_centered()
     test_navigation_and_mouse()
     test_home_end_sequences()
     test_unreadable_directory()
+    test_delete_confirmation()
+    test_delete_refresh_after_external_removal()
     test_stale_mouse_after_resize()
     test_filename_sanitization()
+    test_modification_dates()
+    test_list_type_color_blocks()
+    test_legend_tooltips()
     print("UI pseudo-terminal tests passed")
 
 

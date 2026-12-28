@@ -6,7 +6,7 @@ LDLIBS ?= -lm
 PYTHON ?= python3
 
 WARNFLAGS := -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wformat=2 -Werror
-SOURCES := src/main.c src/ui.c src/scan.c src/layout.c
+SOURCES := src/main.c src/ui.c src/scan.c src/layout.c src/delete.c src/picker.c src/splash.c
 OBJECTS := $(SOURCES:.c=.o)
 
 .PHONY: all test test-ui test-sanitize clean
@@ -16,10 +16,13 @@ all: tuidirstat
 tuidirstat: $(OBJECTS)
 	$(CC) $(LDFLAGS) -o $@ $(OBJECTS) $(LDLIBS)
 
-src/main.o: src/main.c src/ui.h src/scan.h
-src/ui.o: src/ui.c src/ui.h src/scan.h src/layout.h
+src/main.o: src/main.c src/ui.h src/scan.h src/picker.h src/splash.h
+src/picker.o: src/picker.c src/picker.h
+src/splash.o: src/splash.c src/splash.h
+src/ui.o: src/ui.c src/ui.h src/scan.h src/layout.h src/delete.h
 src/scan.o: src/scan.c src/scan.h
 src/layout.o: src/layout.c src/layout.h
+src/delete.o: src/delete.c src/delete.h
 
 src/%.o: src/%.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) -Isrc -c -o $@ $<

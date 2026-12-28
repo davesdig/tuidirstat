@@ -3,6 +3,7 @@
 
 #include "ui.h"
 #include "layout.h"
+#include "delete.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -14,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -38,8 +40,11 @@ typedef enum {
     ACTION_END,
     ACTION_OPEN,
     ACTION_PARENT,
+    ACTION_DELETE,
+    ACTION_YES,
     ACTION_MOUSE_PRESS,
     ACTION_MOUSE_RELEASE,
+    ACTION_MOUSE_MOVE,
     ACTION_WHEEL_UP,
     ACTION_WHEEL_DOWN
 } Action;
@@ -60,6 +65,27 @@ typedef struct {
     int footer_y;
 } UiLayout;
 
+typedef enum {
+    LEGEND_DIRECTORY,
+    LEGEND_FILE_GREEN,
+    LEGEND_FILE_YELLOW,
+    LEGEND_FILE_CYAN,
+    LEGEND_FILE_MAGENTA,
+    LEGEND_FILE_PALETTE,
+    LEGEND_LINK,
+    LEGEND_INCOMPLETE,
+    LEGEND_ERROR,
+    LEGEND_SELECTED,
+    LEGEND_ITEM_COUNT
+} LegendId;
+
+typedef struct {
+    int row;
+    int x;
+    int width;
+    LegendId id;
+} LegendRegion;
+
 typedef struct {
     Node *current;
     size_t selected;
@@ -68,12 +94,19 @@ typedef struct {
     size_t rectangle_count;
     int treemap_error;
     UiLayout layout;
+    LegendRegion legend_regions[LEGEND_ITEM_COUNT];
+    size_t legend_region_count;
+    int hovered_legend;
     int last_click_valid;
     int last_click_x;
     int last_click_y;
     Node *last_click_directory;
     Node *last_click_entry;
     int64_t last_click_time;
+    int confirm_delete;
+    Node *delete_node;
+    size_t delete_index;
+    char notice[256];
 } Ui;
 
 static volatile sig_atomic_t stop_requested = 0;
@@ -434,6 +467,16 @@ static char node_type_marker(const Node *node)
     return '?';
 }
 
+static void draw_list_type_block(int row, const Node *node, size_t index)
+{
+    cursor_to(row, 2);
+    /* Reset reverse video so the type keeps its legend color when selected. */
+    fputs("\033[0m", stdout);
+    fputs(node_style(node, index, 0), stdout);
+    fputc(node_type_marker(node), stdout);
+    fputs("\033[0m", stdout);
+}
+
 static void draw_treemap(Ui *ui)
 {
     Node *directory = ui->current;
@@ -482,13 +525,199 @@ static void draw_treemap(Ui *ui)
     }
 }
 
+typedef struct {
+    LegendId id;
+    const char *style;
+    const char *block;
+    const char *label;
+    const char *tooltip;
+    int space_after;
+} LegendItem;
+
+static const LegendItem legend_items[LEGEND_ITEM_COUNT] = {
+    [LEGEND_DIRECTORY] = {
+        .id = LEGEND_DIRECTORY,
+        .style = "\033[37;44m",
+        .block = " ",
+        .label = "D=Dir",
+        .tooltip = "Blue: directory entry.",
+        .space_after = 1,
+    },
+    [LEGEND_FILE_GREEN] = {
+        .id = LEGEND_FILE_GREEN,
+        .style = "\033[30;42m",
+        .block = "G",
+        .label = "",
+        .tooltip = "Green file color (cycle position 1); visual only.",
+        .space_after = 0,
+    },
+    [LEGEND_FILE_YELLOW] = {
+        .id = LEGEND_FILE_YELLOW,
+        .style = "\033[30;43m",
+        .block = "Y",
+        .label = "",
+        .tooltip = "Yellow file color (cycle position 2); visual only.",
+        .space_after = 0,
+    },
+    [LEGEND_FILE_CYAN] = {
+        .id = LEGEND_FILE_CYAN,
+        .style = "\033[30;46m",
+        .block = "C",
+        .label = "",
+        .tooltip = "Cyan file color (cycle position 3); visual only.",
+        .space_after = 0,
+    },
+    [LEGEND_FILE_MAGENTA] = {
+        .id = LEGEND_FILE_MAGENTA,
+        .style = "\033[30;45m",
+        .block = "M",
+        .label = "",
+        .tooltip = "Magenta file color (cycle position 4); not a link.",
+        .space_after = 0,
+    },
+    [LEGEND_FILE_PALETTE] = {
+        .id = LEGEND_FILE_PALETTE,
+        .style = "",
+        .block = "",
+        .label = "=File colors",
+        .tooltip = "Regular-file colors cycle G/Y/C/M for visual distinction only.",
+        .space_after = 1,
+    },
+    [LEGEND_LINK] = {
+        .id = LEGEND_LINK,
+        .style = "\033[37;45m",
+        .block = " ",
+        .label = "L=Link",
+        .tooltip = "Magenta: symbolic link; targets are not followed.",
+        .space_after = 1,
+    },
+    [LEGEND_INCOMPLETE] = {
+        .id = LEGEND_INCOMPLETE,
+        .style = "\033[30;43m",
+        .block = " ",
+        .label = "~=Incomplete/other",
+        .tooltip = "Yellow: incomplete size information or another entry type.",
+        .space_after = 1,
+    },
+    [LEGEND_ERROR] = {
+        .id = LEGEND_ERROR,
+        .style = "\033[37;41m",
+        .block = " ",
+        .label = "!=Error",
+        .tooltip = "Red: entry could not be scanned.",
+        .space_after = 1,
+    },
+    [LEGEND_SELECTED] = {
+        .id = LEGEND_SELECTED,
+        .style = "\033[30;47m",
+        .block = " ",
+        .label = "S=Selected",
+        .tooltip = "White: selected entry; also shown by reverse video.",
+        .space_after = 0,
+    },
+};
+
+static void draw_legend_entry(Ui *ui, int row, int *column, int maximum_width,
+                              const LegendItem *item)
+{
+    int start = *column;
+    int block_length = (int)strlen(item->block);
+    int label_length = (int)strlen(item->label);
+    int full_width = block_length + label_length + item->space_after;
+    int available = maximum_width - start;
+    int visible_width;
+
+    if (start >= maximum_width || full_width <= 0 || available <= 0) {
+        return;
+    }
+    visible_width = full_width < available ? full_width : available;
+    if (ui->legend_region_count < (size_t)LEGEND_ITEM_COUNT) {
+        ui->legend_regions[ui->legend_region_count++] = (LegendRegion){
+            .row = row,
+            .x = start,
+            .width = visible_width,
+            .id = item->id,
+        };
+    }
+
+    if (block_length > 0) {
+        int block_width = block_length < visible_width ? block_length : visible_width;
+
+        cursor_to(row, start);
+        if (item->style[0] != '\0') {
+            fputs(item->style, stdout);
+        }
+        print_clipped(item->block, block_width);
+        if (item->style[0] != '\0') {
+            fputs("\033[0m", stdout);
+        }
+    }
+    if (label_length > 0 && visible_width > block_length) {
+        draw_text(row, start + block_length, item->label, visible_width - block_length);
+    }
+    if (item->space_after != 0 && visible_width > block_length + label_length) {
+        draw_text(row, start + block_length + label_length, " ", 1);
+    }
+    *column = start + visible_width;
+}
+
+static int legend_hit_test(const Ui *ui, int x, int y)
+{
+    for (size_t i = 0; i < ui->legend_region_count; ++i) {
+        const LegendRegion *region = &ui->legend_regions[i];
+
+        if (region->row == y && x >= region->x && x < region->x + region->width) {
+            return region->id;
+        }
+    }
+    return -1;
+}
+
+static void draw_tooltip(Ui *ui)
+{
+    const char *text;
+
+    if (ui->confirm_delete || ui->hovered_legend < 0 ||
+        ui->hovered_legend >= LEGEND_ITEM_COUNT) {
+        return;
+    }
+    text = legend_items[ui->hovered_legend].tooltip;
+    draw_text(ui->layout.footer_y, 0, "Tooltip: ", ui->layout.columns);
+    if (ui->layout.columns > 9) {
+        draw_text(ui->layout.footer_y, 9, text, ui->layout.columns - 9);
+    }
+}
+
+static void draw_legend(Ui *ui)
+{
+    int row = ui->layout.list_header_y;
+    int columns = ui->layout.columns;
+    int column = columns < 8 ? columns : 8;
+
+    ui->legend_region_count = 0;
+    draw_text(row, 0, "Legend: ", columns);
+    for (size_t i = 0; i < sizeof(legend_items) / sizeof(legend_items[0]); ++i) {
+        draw_legend_entry(ui, row, &column, columns, &legend_items[i]);
+    }
+}
+
+static void format_modification_date(const Node *node, char *buffer, size_t buffer_size)
+{
+    struct tm local_time;
+
+    if (!node->modification_time_valid ||
+        localtime_r(&node->modification_time, &local_time) == NULL ||
+        strftime(buffer, buffer_size, "%Y-%m-%d", &local_time) == 0) {
+        snprintf(buffer, buffer_size, "----------");
+    }
+}
+
 static void draw_list(Ui *ui)
 {
     size_t count = ui->current->child_count;
     size_t visible = ui->layout.list.height > 0 ? (size_t)ui->layout.list.height : 0;
 
-    draw_text(ui->layout.list_header_y, 0, "    Type  Size       Name",
-              ui->layout.columns);
+    draw_legend(ui);
     if (count == 0) {
         const char *message = ui->current->scan_error != 0 ? "Directory unreadable" :
                               ui->current->size_incomplete ? "Directory contents incomplete" :
@@ -501,9 +730,12 @@ static void draw_list(Ui *ui)
         size_t index = ui->list_scroll + row;
         Node *node;
         char size[32];
+        char date[32];
         char prefix[64];
         int prefix_length;
         int selected;
+        /* Keep at least eight columns for the name on narrow terminals. */
+        int show_date = ui->layout.columns >= 36;
 
         if (index >= count) {
             break;
@@ -511,8 +743,14 @@ static void draw_list(Ui *ui)
         node = ui->current->children[index];
         selected = index == ui->selected;
         human_size(node->total_size, size, sizeof(size));
-        prefix_length = snprintf(prefix, sizeof(prefix), "%c %c %10s  ",
-                                 selected ? '>' : ' ', node_type_marker(node), size);
+        format_modification_date(node, date, sizeof(date));
+        if (show_date) {
+            prefix_length = snprintf(prefix, sizeof(prefix), "%c %c %10s  %s  ",
+                                     selected ? '>' : ' ', node_type_marker(node), size, date);
+        } else {
+            prefix_length = snprintf(prefix, sizeof(prefix), "%c %c %10s  ",
+                                     selected ? '>' : ' ', node_type_marker(node), size);
+        }
         if (prefix_length < 0) {
             continue;
         }
@@ -532,16 +770,31 @@ static void draw_list(Ui *ui)
         if (prefix_length < ui->layout.columns) {
             print_clipped(node->name, ui->layout.columns - prefix_length);
         }
+        draw_list_type_block(ui->layout.list.y + (int)row, node, index);
         if (selected) {
             fputs("\033[0m", stdout);
         }
     }
 }
 
+static void draw_delete_confirmation(Ui *ui)
+{
+    char prompt[512];
+
+    if (ui->delete_node->type == NODE_DIRECTORY) {
+        snprintf(prompt, sizeof(prompt), "Delete directory '%s' recursively? ",
+                 ui->delete_node->name);
+    } else {
+        snprintf(prompt, sizeof(prompt), "Delete '%s'? ", ui->delete_node->name);
+    }
+    draw_text(1, 0, prompt, ui->layout.columns);
+}
+
 static void render(Ui *ui)
 {
     char size[32];
-    char status[256];
+    char status[512];
+    int confirming = ui->confirm_delete && ui->delete_node != NULL;
 
     compute_layout(&ui->layout);
     fputs("\033[H\033[2J", stdout);
@@ -558,18 +811,28 @@ static void render(Ui *ui)
     ensure_visible(ui);
     draw_text(0, 0, "tuidirstat  ", ui->layout.columns);
     draw_text(0, 12, ui->current->path, ui->layout.columns - 12);
-    human_size(ui->current->total_size, size, sizeof(size));
-    snprintf(status, sizeof(status), "Total: %s  Entries: %zu%s",
-             size, ui->current->child_count,
-             ui->current->size_incomplete ? "  [incomplete sizes]" : "");
-    if (ui->current->scan_error != 0) {
-        size_t used = strlen(status);
-        if (used < sizeof(status)) {
-            snprintf(status + used, sizeof(status) - used, "  [%s]",
-                     strerror(ui->current->scan_error));
+    if (confirming) {
+        draw_delete_confirmation(ui);
+    } else {
+        human_size(ui->current->total_size, size, sizeof(size));
+        snprintf(status, sizeof(status), "Total: %s  Entries: %zu%s",
+                 size, ui->current->child_count,
+                 ui->current->size_incomplete ? "  [incomplete sizes]" : "");
+        if (ui->current->scan_error != 0) {
+            size_t used = strlen(status);
+            if (used < sizeof(status)) {
+                snprintf(status + used, sizeof(status) - used, "  [%s]",
+                         strerror(ui->current->scan_error));
+            }
         }
+        if (ui->notice[0] != '\0') {
+            size_t used = strlen(status);
+            if (used < sizeof(status)) {
+                snprintf(status + used, sizeof(status) - used, "  [%s]", ui->notice);
+            }
+        }
+        draw_text(1, 0, status, ui->layout.columns);
     }
-    draw_text(1, 0, status, ui->layout.columns);
 
     if (refresh_treemap(ui)) {
         draw_treemap(ui);
@@ -578,9 +841,15 @@ static void render(Ui *ui)
                   ui->layout.treemap.width - 2);
     }
     draw_list(ui);
-    draw_text(ui->layout.footer_y, 0,
-              "q quit  Enter open  Back space parent  arrows select  click/double-click  wheel scroll",
-              ui->layout.columns);
+    if (confirming) {
+        draw_text(ui->layout.footer_y, 0,
+                  "y confirm deletion; any other key cancels", ui->layout.columns);
+    } else {
+        draw_text(ui->layout.footer_y, 0,
+                  "q quit  d delete  Enter open  Back space parent  arrows select  mouse",
+                  ui->layout.columns);
+    }
+    draw_tooltip(ui);
     fflush(stdout);
 }
 
@@ -646,6 +915,168 @@ static void move_selection(Ui *ui, size_t amount, int forwards)
     }
 }
 
+static void recompute_sizes(Node *directory)
+{
+    Node *node = directory;
+
+    while (node != NULL && node->type == NODE_DIRECTORY) {
+        uint64_t total = 0;
+        int incomplete = node->scan_error != 0;
+
+        for (size_t i = 0; i < node->child_count; ++i) {
+            Node *child = node->children[i];
+            if (child->scan_error != 0 || child->size_incomplete) {
+                incomplete = 1;
+            }
+            if (UINT64_MAX - total < child->total_size) {
+                total = UINT64_MAX;
+                incomplete = 1;
+            } else {
+                total += child->total_size;
+            }
+        }
+        node->total_size = total;
+        node->size_incomplete = incomplete;
+        node = node->parent;
+    }
+}
+
+static void remove_child(Node *parent, size_t index)
+{
+    Node *child = parent->children[index];
+
+    child->parent = NULL;
+    memmove(parent->children + index, parent->children + index + 1,
+            (parent->child_count - index - 1) * sizeof(*parent->children));
+    --parent->child_count;
+    parent->children[parent->child_count] = NULL;
+    node_free(child);
+}
+
+static int refresh_current(Ui *ui, char *error, size_t error_size)
+{
+    Node *current = ui->current;
+    Node *fresh = scan_directory(current->path, error, error_size);
+    Node **old_children;
+    size_t old_count;
+
+    if (fresh == NULL) {
+        return -1;
+    }
+    if (fresh->dev != current->dev || fresh->ino != current->ino) {
+        node_free(fresh);
+        if (error != NULL && error_size > 0) {
+            snprintf(error, error_size, "directory changed while refreshing");
+        }
+        return -1;
+    }
+
+    old_children = current->children;
+    old_count = current->child_count;
+    for (size_t i = 0; i < old_count; ++i) {
+        old_children[i]->parent = NULL;
+    }
+    for (size_t i = 0; i < old_count; ++i) {
+        node_free(old_children[i]);
+    }
+    free(old_children);
+
+    current->children = fresh->children;
+    current->child_count = fresh->child_count;
+    current->child_capacity = fresh->child_capacity;
+    for (size_t i = 0; i < current->child_count; ++i) {
+        current->children[i]->parent = current;
+    }
+    current->total_size = fresh->total_size;
+    current->scan_error = fresh->scan_error;
+    current->size_incomplete = fresh->size_incomplete;
+    fresh->children = NULL;
+    fresh->child_count = 0;
+    fresh->child_capacity = 0;
+    node_free(fresh);
+
+    recompute_sizes(current);
+    if (ui->selected >= current->child_count) {
+        ui->selected = current->child_count > 0 ? current->child_count - 1 : 0;
+    }
+    return 0;
+}
+
+static void set_notice(Ui *ui, const char *text)
+{
+    size_t length = strlen(text);
+
+    if (length >= sizeof(ui->notice)) {
+        length = sizeof(ui->notice) - 1;
+    }
+    memcpy(ui->notice, text, length);
+    ui->notice[length] = '\0';
+}
+
+static void append_notice(Ui *ui, const char *text)
+{
+    size_t used = strlen(ui->notice);
+    size_t length = strlen(text);
+
+    if (used >= sizeof(ui->notice)) {
+        return;
+    }
+    if (length > sizeof(ui->notice) - used - 1) {
+        length = sizeof(ui->notice) - used - 1;
+    }
+    memcpy(ui->notice + used, text, length);
+    ui->notice[used + length] = '\0';
+}
+
+static void delete_selected(Ui *ui)
+{
+    Node *node = ui->delete_node;
+    size_t index = ui->delete_index;
+    char error[256];
+    char refresh_error[256];
+    char message[512];
+    struct stat status;
+    int failed = 0;
+
+    ui->confirm_delete = 0;
+    ui->delete_node = NULL;
+    ui->last_click_valid = 0;
+    if (node == NULL || ui->current == NULL || index >= ui->current->child_count ||
+        ui->current->children[index] != node) {
+        snprintf(ui->notice, sizeof(ui->notice), "delete cancelled: entry is no longer selected");
+        return;
+    }
+
+    if (lstat(node->path, &status) != 0) {
+        snprintf(error, sizeof(error), "%s", strerror(errno));
+        failed = 1;
+    } else if (status.st_dev != node->dev || status.st_ino != node->ino) {
+        snprintf(error, sizeof(error), "entry changed; refusing to delete");
+        failed = 1;
+    } else if (delete_path(node->path, error, sizeof(error)) != 0) {
+        failed = 1;
+    }
+
+    if (!failed) {
+        snprintf(message, sizeof(message), "deleted '%s'", node->name);
+        set_notice(ui, message);
+        remove_child(ui->current, index);
+    } else {
+        snprintf(message, sizeof(message), "delete failed: %s", error);
+        set_notice(ui, message);
+        if (refresh_current(ui, refresh_error, sizeof(refresh_error)) == 0) {
+            append_notice(ui, "; view refreshed");
+        } else {
+            snprintf(message, sizeof(message), "; refresh failed: %s", refresh_error);
+            append_notice(ui, message);
+        }
+    }
+    if (ui->selected >= ui->current->child_count) {
+        ui->selected = ui->current->child_count > 0 ? ui->current->child_count - 1 : 0;
+    }
+    ensure_visible(ui);
+}
+
 static void handle_mouse(Ui *ui, const Input *input)
 {
     int x;
@@ -655,10 +1086,17 @@ static void handle_mouse(Ui *ui, const Input *input)
 
     if (!ui->layout.valid) {
         ui->last_click_valid = 0;
+        ui->hovered_legend = -1;
         return;
     }
     x = input->x - 1;
     y = input->y - 1;
+    if (input->action == ACTION_MOUSE_MOVE || input->action == ACTION_MOUSE_PRESS) {
+        ui->hovered_legend = legend_hit_test(ui, x, y);
+    }
+    if (input->action == ACTION_MOUSE_MOVE) {
+        return;
+    }
     if (input->action == ACTION_WHEEL_UP || input->action == ACTION_WHEEL_DOWN) {
         ui->last_click_valid = 0;
         move_selection(ui, 3, input->action == ACTION_WHEEL_DOWN);
@@ -778,6 +1216,11 @@ static int parse_mouse_sequence(const char *parameters, char final, Input *input
         input->action = ACTION_WHEEL_UP;
     } else if (button == 65) {
         input->action = ACTION_WHEEL_DOWN;
+    } else if ((button & 32) != 0) {
+        /* SGR motion events include bit 32; 35 means no button is pressed. */
+        input->action = ACTION_MOUSE_MOVE;
+        input->x = (int)x;
+        input->y = (int)y;
     } else if (button == 0) {
         input->action = ACTION_MOUSE_PRESS;
         input->x = (int)x;
@@ -804,6 +1247,9 @@ static Action escape_action(unsigned char final, const char *parameters)
     case 'F':
         return ACTION_END;
     case '~':
+        if (strcmp(parameters, "3") == 0) {
+            return ACTION_DELETE;
+        }
         if (strcmp(parameters, "1") == 0 || strcmp(parameters, "7") == 0) {
             return ACTION_HOME;
         }
@@ -946,6 +1392,14 @@ static Input read_input(void)
     case 'G':
         input.action = ACTION_END;
         break;
+    case 'd':
+    case 'D':
+        input.action = ACTION_DELETE;
+        break;
+    case 'y':
+    case 'Y':
+        input.action = ACTION_YES;
+        break;
     case 12:
         input.action = ACTION_RENDER;
         break;
@@ -1021,7 +1475,8 @@ int ui_run(Node *root)
     resize_requested = 0;
     memset(&ui, 0, sizeof(ui));
     ui.current = root;
-    fputs("\033[?1049h\033[?25l\033[?1000h\033[?1006h", stdout);
+    ui.hovered_legend = -1;
+    fputs("\033[?1049h\033[?25l\033[?1000h\033[?1003h\033[?1006h", stdout);
 
     while (running && !stop_requested) {
         if (needs_render || resize_requested) {
@@ -1030,6 +1485,20 @@ int ui_run(Node *root)
             needs_render = 0;
         }
         Input input = read_input();
+        if (ui.confirm_delete) {
+            if (input.action == ACTION_RESIZE || input.action == ACTION_RENDER) {
+                needs_render = 1;
+            } else if (input.action == ACTION_YES) {
+                delete_selected(&ui);
+                needs_render = 1;
+            } else {
+                ui.confirm_delete = 0;
+                ui.delete_node = NULL;
+                snprintf(ui.notice, sizeof(ui.notice), "delete cancelled");
+                needs_render = 1;
+            }
+            continue;
+        }
         if (input.action != ACTION_MOUSE_PRESS && input.action != ACTION_MOUSE_RELEASE) {
             ui.last_click_valid = 0;
         }
@@ -1038,6 +1507,9 @@ int ui_run(Node *root)
             running = 0;
             break;
         case ACTION_RESIZE:
+            ui.hovered_legend = -1;
+            needs_render = 1;
+            break;
         case ACTION_RENDER:
             needs_render = 1;
             break;
@@ -1075,6 +1547,29 @@ int ui_run(Node *root)
             go_parent(&ui);
             needs_render = 1;
             break;
+        case ACTION_DELETE:
+            if (ui.selected < ui.current->child_count) {
+                ui.confirm_delete = 1;
+                ui.delete_node = ui.current->children[ui.selected];
+                ui.delete_index = ui.selected;
+                ui.notice[0] = '\0';
+            } else {
+                snprintf(ui.notice, sizeof(ui.notice), "no entry selected");
+            }
+            needs_render = 1;
+            break;
+        case ACTION_YES:
+        case ACTION_NONE:
+            break;
+        case ACTION_MOUSE_MOVE: {
+            int previous_hover = ui.hovered_legend;
+
+            handle_mouse(&ui, &input);
+            if (previous_hover != ui.hovered_legend) {
+                needs_render = 1;
+            }
+            break;
+        }
         case ACTION_MOUSE_PRESS:
         case ACTION_MOUSE_RELEASE:
         case ACTION_WHEEL_UP:
@@ -1082,12 +1577,10 @@ int ui_run(Node *root)
             handle_mouse(&ui, &input);
             needs_render = 1;
             break;
-        case ACTION_NONE:
-            break;
         }
     }
 
-    fputs("\033[0m\033[?1006l\033[?1000l\033[?25h\033[?1049l", stdout);
+    fputs("\033[0m\033[?1006l\033[?1003l\033[?1000l\033[?25h\033[?1049l", stdout);
     fflush(stdout);
     free(ui.rectangles);
     if (terminal_raw) {

@@ -4,7 +4,13 @@
 and directories. It scans one directory tree and shows the entries at the
 current level in both a WinDirStat-style treemap and a synchronized list.
 Directory rectangles have cyan `=` borders, file rectangles have green `-`
-borders, and the selected rectangle has a white border.
+borders, and the selected rectangle has a white border. The list header includes
+a color legend: blue directories, a green/yellow/cyan/magenta regular-file color
+cycle, magenta links, yellow incomplete/other entries, red errors, and white
+selection. The file colors are for visual distinction, not separate file
+categories. Hover over a legend item for a descriptive tooltip. List rows include
+the last-modified date (`YYYY-MM-DD`) between size and name when there is enough
+horizontal space.
 
 The implementation is dependency-free C11 code using Linux/POSIX APIs with
 ANSI terminal rendering. It does not require OpenTUI or any third-party
@@ -40,12 +46,36 @@ sanitizers enabled.
 ./tuidirstat [directory]
 ```
 
-The default directory is the current working directory. A directory beginning
-with `-` can be passed after `--`, for example `./tuidirstat -- -data`.
+With a directory argument, that directory is scanned directly. A directory
+beginning with `-` can be passed after `--`, for example `./tuidirstat -- -data`.
 The input and output must be attached to a terminal. The interface needs at
-least 20 columns by 8 rows. While scanning, a progress line shows the selected
-directory and live counts of entries and directories scanned; final counts are
-shown before the interactive interface opens.
+least 20 columns by 8 rows. While scanning, a splash screen shows the
+TUIDirStat logo from `logo-ascii-color.txt`, the current directory being visited,
+and live entry/directory counts. The logo is centered in the splash area below
+the progress header, with centered cropping on smaller terminals. It is redrawn
+when the terminal is resized during scanning. It is loaded from the working
+directory or next to the executable. Periodic directory and count refreshes are
+throttled to one update every 100 ms; initial and final notifications are still
+emitted. A first pass counts the entries; a second pass then shows a determinate
+0–100% progress bar. The bar remains below 100% until the second scan finishes
+successfully. Filesystem changes between passes can make the percentage
+approximate. Final counts are shown before the interactive interface opens.
+Ctrl+C terminates an in-progress scan.
+
+If no directory is supplied (including a bare `--`), the program opens a folder
+picker instead of scanning the current directory immediately. The picker starts
+in the current working directory and lists subdirectories. Use the arrow keys or
+`j`/`k` to browse, Right/`l` or a mouse double-click to enter a folder, and
+Backspace/Left/`h` to go to its parent. Enter or the **Select root** button chooses
+the highlighted subdirectory (or the current directory when the parent row is
+selected); `s` always chooses the current directory. **Cancel**, `q`, or Escape
+cancels.
+
+Press `:` to enter a relative path or `/` to enter an absolute path. In path-input
+mode, Tab completes directory names (including a common prefix when several
+match), and Enter selects the typed directory. Escape leaves path-input mode;
+Ctrl-C always cancels the picker. Mouse clicks select list rows, double-clicks
+open folders, and the wheel moves the selection.
 
 ## Controls
 
@@ -55,9 +85,11 @@ shown before the interactive interface opens.
 | Home/End or `g`/`G` | Jump to the first/last entry |
 | Page Up/Page Down or `b`/`f` | Move by one visible list page |
 | Enter, Right, or `l` | Open the selected directory |
+| `d` or Delete | Request deletion of the selected file or directory |
 | Backspace, Left, or `h` | Go to the parent directory |
 | Mouse click | Select an entry in the list or treemap |
 | Mouse double-click | Select and open a directory |
+| Mouse hover over legend | Show a description of that legend item |
 | Mouse wheel | Move the selection through the list |
 | `q`, Ctrl-C, or a standalone Escape | Quit |
 | Ctrl-L | Redraw |
@@ -65,6 +97,13 @@ shown before the interactive interface opens.
 The list and treemap always use the same selected entry. Returning to a parent
 directory selects the directory that was just left. Terminal resizing redraws
 the interface.
+
+Deletion is limited to the selected entry in the current directory; the root
+directory itself cannot be deleted. Press `d` or Delete to show a confirmation
+prompt. Only `y` confirms; any other key cancels. Directories are removed
+recursively without following symbolic links, and a symbolic link is removed
+without deleting its target. If deletion fails partway through, the error is
+shown and the current directory is refreshed when possible.
 
 ## Size accounting and errors
 
@@ -103,4 +142,7 @@ children when running unprivileged, treemap ordering, zero-sized entries,
 rectangle coverage, overlap prevention, randomized geometry, and coordinate
 boundaries. Scanner tests also verify progress callback counts. The PTY tests
 verify scan feedback and cover keyboard and mouse navigation, Home/End variants,
-unreadable directories, resizing, and filename sanitization.
+unreadable directories, resizing, filename sanitization, deletion confirmation,
+recursive deletion, symlink safety, refresh after external removal, and no-argument
+folder picking with keyboard, mouse, and path completion. PTY tests also cover the
+scan splash, current-directory progress, and centered logo.
