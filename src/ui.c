@@ -26,6 +26,9 @@
 #define MIN_ROWS 8
 #define ESCAPE_TIMEOUT_MS 40
 #define DOUBLE_CLICK_MS 500
+#define CONTEXT_MENU_OPTION_COUNT 2
+#define CONTEXT_MENU_WIDTH 20
+#define CONTEXT_MENU_HEIGHT 4
 
 typedef enum {
     ACTION_NONE,
@@ -42,6 +45,8 @@ typedef enum {
     ACTION_PARENT,
     ACTION_DELETE,
     ACTION_YES,
+    ACTION_CANCEL,
+    ACTION_CONTEXT_MENU,
     ACTION_MOUSE_PRESS,
     ACTION_MOUSE_RELEASE,
     ACTION_MOUSE_MOVE,
@@ -107,6 +112,12 @@ typedef struct {
     int confirm_delete;
     Node *delete_node;
     size_t delete_index;
+    int context_menu_open;
+    int context_menu_selected;
+    size_t context_menu_index;
+    Rect context_menu_rect;
+    int details_open;
+    Node *details_node;
     char notice[256];
 } Ui;
 
@@ -468,6 +479,23 @@ static char node_type_marker(const Node *node)
     return '?';
 }
 
+static const char *node_type_name(const Node *node)
+{
+    switch (node->type) {
+    case NODE_DIRECTORY:
+        return "Directory";
+    case NODE_FILE:
+        return "Regular file";
+    case NODE_SYMLINK:
+        return "Symbolic link";
+    case NODE_OTHER:
+        return "Other";
+    case NODE_ERROR:
+        return "Error";
+    }
+    return "Unknown";
+}
+
 static void draw_list_type_block(int row, const Node *node, size_t index)
 {
     cursor_to(row, 2);
@@ -678,8 +706,8 @@ static void draw_tooltip(Ui *ui)
 {
     const char *text;
 
-    if (ui->confirm_delete || ui->hovered_legend < 0 ||
-        ui->hovered_legend >= LEGEND_ITEM_COUNT) {
+    if (ui->confirm_delete || ui->context_menu_open || ui->details_open ||
+        ui->hovered_legend < 0 || ui->hovered_legend >= LEGEND_ITEM_COUNT) {
         return;
     }
     text = legend_items[ui->hovered_legend].tooltip;
@@ -709,6 +737,18 @@ static void format_modification_date(const Node *node, char *buffer, size_t buff
     if (!node->modification_time_valid ||
         localtime_r(&node->modification_time, &local_time) == NULL ||
         strftime(buffer, buffer_size, "%Y-%m-%d", &local_time) == 0) {
+        snprintf(buffer, buffer_size, "----------");
+    }
+}
+
+static void format_modification_timestamp(const Node *node, char *buffer,
+                                          size_t buffer_size)
+{
+    struct tm local_time;
+
+    if (!node->modification_time_valid ||
+        localtime_r(&node->modification_time, &local_time) == NULL ||
+        strftime(buffer, buffer_size, "%Y-%m-%d %H:%M:%S", &local_time) == 0) {
         snprintf(buffer, buffer_size, "----------");
     }
 }
@@ -778,6 +818,130 @@ static void draw_list(Ui *ui)
     }
 }
 
+static void draw_popup_frame(Rect rectangle)
+{
+    if (rectangle.width < 2 || rectangle.height < 2) {
+        return;
+    }
+    for (int row = 0; row < rectangle.height; ++row) {
+        draw_spaces(rectangle.y + row, rectangle.x, rectangle.width,
+                    "\033[47;30m");
+    }
+
+    cursor_to(rectangle.y, rectangle.x);
+    fputs("\033[1;30;47m┌", stdout);
+    for (int column = 1; column < rectangle.width - 1; ++column) {
+        fputs("─", stdout);
+    }
+    fputs("┐\033[0m", stdout);
+    for (int row = 1; row < rectangle.height - 1; ++row) {
+        cursor_to(rectangle.y + row, rectangle.x);
+        fputs("\033[1;30;47m│\033[0m", stdout);
+        cursor_to(rectangle.y + row, rectangle.x + rectangle.width - 1);
+        fputs("\033[1;30;47m│\033[0m", stdout);
+    }
+    cursor_to(rectangle.y + rectangle.height - 1, rectangle.x);
+    fputs("\033[1;30;47m└", stdout);
+    for (int column = 1; column < rectangle.width - 1; ++column) {
+        fputs("─", stdout);
+    }
+    fputs("┘\033[0m", stdout);
+}
+
+static void draw_context_menu(Ui *ui)
+{
+    static const char *const labels[CONTEXT_MENU_OPTION_COUNT] = {
+        "Delete", "Details"
+    };
+    Rect rectangle = ui->context_menu_rect;
+
+    draw_popup_frame(rectangle);
+    for (size_t i = 0; i < CONTEXT_MENU_OPTION_COUNT; ++i) {
+        int selected = ui->context_menu_selected == (int)i;
+
+        if (selected) {
+            fputs("\033[7m", stdout);
+        }
+        draw_text(rectangle.y + 1 + (int)i, rectangle.x + 2, labels[i],
+                  rectangle.width - 4);
+        if (selected) {
+            fputs("\033[0m", stdout);
+        }
+    }
+}
+
+static void draw_detail_line(Rect dialog, int row, const char *text)
+{
+    if (row > dialog.y && row < dialog.y + dialog.height - 1) {
+        draw_text(row, dialog.x + 1, text, dialog.width - 2);
+    }
+}
+
+static void draw_details_dialog(Ui *ui)
+{
+    Node *node = ui->details_node;
+    Rect dialog;
+    char size[32];
+    char timestamp[32];
+    char line[1024];
+    int width = ui->layout.columns - 4;
+    int height = 12;
+    int row;
+
+    if (node == NULL) {
+        return;
+    }
+    if (width > 64) {
+        width = 64;
+    }
+    if (width < 20) {
+        width = ui->layout.columns;
+    }
+    if (height > ui->layout.rows - 2) {
+        height = ui->layout.rows - 2;
+    }
+    if (height < 4) {
+        height = 4;
+    }
+    dialog = (Rect){
+        .x = (ui->layout.columns - width) / 2,
+        .y = (ui->layout.rows - height) / 2,
+        .width = width,
+        .height = height,
+    };
+    draw_popup_frame(dialog);
+    row = dialog.y + 1;
+    draw_detail_line(dialog, row++, "Details");
+    snprintf(line, sizeof(line), "Name: %s", node->name);
+    draw_detail_line(dialog, row++, line);
+    snprintf(line, sizeof(line), "Path: %s", node->path);
+    draw_detail_line(dialog, row++, line);
+    snprintf(line, sizeof(line), "Type: %s", node_type_name(node));
+    draw_detail_line(dialog, row++, line);
+    human_size(node->total_size, size, sizeof(size));
+    snprintf(line, sizeof(line), "Size: %s (%llu bytes)", size,
+             (unsigned long long)node->total_size);
+    draw_detail_line(dialog, row++, line);
+    format_modification_timestamp(node, timestamp, sizeof(timestamp));
+    snprintf(line, sizeof(line), "Modified: %s", timestamp);
+    draw_detail_line(dialog, row++, line);
+    snprintf(line, sizeof(line), "Device: %llu  Inode: %llu",
+             (unsigned long long)node->dev, (unsigned long long)node->ino);
+    draw_detail_line(dialog, row++, line);
+    if (node->type == NODE_DIRECTORY) {
+        snprintf(line, sizeof(line), "Entries: %zu", node->child_count);
+        draw_detail_line(dialog, row++, line);
+    }
+    if (node->scan_error != 0) {
+        snprintf(line, sizeof(line), "Status: %s", strerror(node->scan_error));
+    } else if (node->size_incomplete) {
+        snprintf(line, sizeof(line), "Status: incomplete sizes");
+    } else {
+        snprintf(line, sizeof(line), "Status: OK");
+    }
+    draw_detail_line(dialog, row, line);
+}
+
 static void draw_delete_confirmation(Ui *ui)
 {
     char prompt[512];
@@ -845,12 +1009,24 @@ static void render(Ui *ui)
     if (confirming) {
         draw_text(ui->layout.footer_y, 0,
                   "y confirm deletion; any other key cancels", ui->layout.columns);
+    } else if (ui->context_menu_open) {
+        draw_text(ui->layout.footer_y, 0,
+                  "arrows choose  Enter select  Esc close", ui->layout.columns);
+    } else if (ui->details_open) {
+        draw_text(ui->layout.footer_y, 0, "Enter/Esc close details",
+                  ui->layout.columns);
     } else {
         draw_text(ui->layout.footer_y, 0,
                   "q quit  d delete  Enter open  Back space parent  arrows select  mouse",
                   ui->layout.columns);
     }
     draw_tooltip(ui);
+    if (ui->context_menu_open && !confirming) {
+        draw_context_menu(ui);
+    }
+    if (ui->details_open && !confirming) {
+        draw_details_dialog(ui);
+    }
     fflush(stdout);
 }
 
@@ -860,6 +1036,28 @@ static int rectangle_contains(Rect rectangle, int x, int y)
            x >= rectangle.x && y >= rectangle.y &&
            (int64_t)x < (int64_t)rectangle.x + rectangle.width &&
            (int64_t)y < (int64_t)rectangle.y + rectangle.height;
+}
+
+static int entry_at(Ui *ui, int x, int y, size_t *index)
+{
+    if (rectangle_contains(ui->layout.list, x, y)) {
+        size_t list_index = ui->list_scroll + (size_t)(y - ui->layout.list.y);
+
+        if (list_index >= ui->current->child_count) {
+            return 0;
+        }
+        *index = list_index;
+        return 1;
+    }
+    if (!ui->treemap_error && ui->rectangle_count == ui->current->child_count) {
+        for (size_t i = 0; i < ui->current->child_count; ++i) {
+            if (rectangle_contains(ui->rectangles[i], x, y)) {
+                *index = i;
+                return 1;
+            }
+        }
+    }
+    return 0;
 }
 
 static void open_selected(Ui *ui)
@@ -1080,16 +1278,158 @@ static void delete_selected(Ui *ui)
     ensure_visible(ui);
 }
 
+static void close_context_menu(Ui *ui)
+{
+    ui->context_menu_open = 0;
+    ui->context_menu_selected = 0;
+    ui->context_menu_index = 0;
+}
+
+static void close_details(Ui *ui)
+{
+    ui->details_open = 0;
+    ui->details_node = NULL;
+}
+
+static void request_delete(Ui *ui, size_t index)
+{
+    if (ui->current == NULL || index >= ui->current->child_count) {
+        return;
+    }
+    ui->confirm_delete = 1;
+    ui->delete_node = ui->current->children[index];
+    ui->delete_index = index;
+    ui->context_menu_open = 0;
+    ui->details_open = 0;
+    ui->details_node = NULL;
+    ui->notice[0] = '\0';
+}
+
+static void show_details(Ui *ui, size_t index)
+{
+    if (ui->current == NULL || index >= ui->current->child_count) {
+        return;
+    }
+    ui->details_node = ui->current->children[index];
+    ui->details_open = 1;
+    ui->context_menu_open = 0;
+}
+
+static void activate_context_menu(Ui *ui)
+{
+    if (ui->context_menu_index >= ui->current->child_count) {
+        close_context_menu(ui);
+        return;
+    }
+    if (ui->context_menu_selected == 0) {
+        request_delete(ui, ui->context_menu_index);
+    } else {
+        show_details(ui, ui->context_menu_index);
+    }
+}
+
+static int context_menu_option_at(Ui *ui, const Input *input)
+{
+    int x = input->x - 1;
+    int y = input->y - 1;
+
+    if (!ui->context_menu_open) {
+        return -1;
+    }
+    for (int i = 0; i < CONTEXT_MENU_OPTION_COUNT; ++i) {
+        Rect option = {
+            .x = ui->context_menu_rect.x + 1,
+            .y = ui->context_menu_rect.y + 1 + i,
+            .width = ui->context_menu_rect.width - 2,
+            .height = 1,
+        };
+
+        if (rectangle_contains(option, x, y)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int handle_context_menu_input(Ui *ui, const Input *input)
+{
+    int option;
+
+    switch (input->action) {
+    case ACTION_CANCEL:
+        close_context_menu(ui);
+        return 1;
+    case ACTION_OPEN:
+        activate_context_menu(ui);
+        return 1;
+    case ACTION_DELETE:
+        request_delete(ui, ui->context_menu_index);
+        return 1;
+    case ACTION_UP:
+    case ACTION_DOWN:
+        ui->context_menu_selected = 1 - ui->context_menu_selected;
+        return 1;
+    case ACTION_MOUSE_MOVE:
+        option = context_menu_option_at(ui, input);
+        if (option >= 0 && option != ui->context_menu_selected) {
+            ui->context_menu_selected = option;
+            return 1;
+        }
+        return 0;
+    case ACTION_MOUSE_PRESS:
+        option = context_menu_option_at(ui, input);
+        if (option >= 0) {
+            ui->context_menu_selected = option;
+            activate_context_menu(ui);
+        } else {
+            close_context_menu(ui);
+        }
+        return 1;
+    case ACTION_CONTEXT_MENU:
+        close_context_menu(ui);
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static void position_context_menu(Ui *ui, int x, int y)
+{
+    int menu_x = x;
+    int menu_y = y;
+
+    if (menu_x > ui->layout.columns - CONTEXT_MENU_WIDTH) {
+        menu_x = ui->layout.columns - CONTEXT_MENU_WIDTH;
+    }
+    if (menu_y > ui->layout.rows - CONTEXT_MENU_HEIGHT) {
+        menu_y = ui->layout.rows - CONTEXT_MENU_HEIGHT;
+    }
+    if (menu_x < 0) {
+        menu_x = 0;
+    }
+    if (menu_y < 0) {
+        menu_y = 0;
+    }
+    ui->context_menu_rect = (Rect){
+        .x = menu_x,
+        .y = menu_y,
+        .width = CONTEXT_MENU_WIDTH,
+        .height = CONTEXT_MENU_HEIGHT,
+    };
+}
+
 static void handle_mouse(Ui *ui, const Input *input)
 {
     int x;
     int y;
     size_t index = 0;
-    int found = 0;
 
     if (!ui->layout.valid) {
         ui->last_click_valid = 0;
         ui->hovered_legend = -1;
+        ui->context_menu_open = 0;
+        ui->details_open = 0;
+        ui->details_node = NULL;
         return;
     }
     x = input->x - 1;
@@ -1105,25 +1445,26 @@ static void handle_mouse(Ui *ui, const Input *input)
         move_selection(ui, 3, input->action == ACTION_WHEEL_DOWN);
         return;
     }
+    if (input->action == ACTION_CONTEXT_MENU) {
+        if (!entry_at(ui, x, y, &index)) {
+            ui->last_click_valid = 0;
+            return;
+        }
+        ui->selected = index;
+        ensure_visible(ui);
+        ui->context_menu_index = index;
+        ui->context_menu_selected = 0;
+        ui->context_menu_open = 1;
+        ui->details_open = 0;
+        ui->details_node = NULL;
+        ui->last_click_valid = 0;
+        position_context_menu(ui, x, y);
+        return;
+    }
     if (input->action != ACTION_MOUSE_PRESS) {
         return;
     }
-
-    if (rectangle_contains(ui->layout.list, x, y)) {
-        index = ui->list_scroll + (size_t)(y - ui->layout.list.y);
-        if (index < ui->current->child_count) {
-            found = 1;
-        }
-    } else if (!ui->treemap_error && ui->rectangle_count == ui->current->child_count) {
-        for (size_t i = 0; i < ui->current->child_count; ++i) {
-            if (rectangle_contains(ui->rectangles[i], x, y)) {
-                index = i;
-                found = 1;
-                break;
-            }
-        }
-    }
-    if (!found) {
+    if (!entry_at(ui, x, y, &index)) {
         ui->last_click_valid = 0;
         return;
     }
@@ -1228,6 +1569,10 @@ static int parse_mouse_sequence(const char *parameters, char final, Input *input
         input->action = ACTION_MOUSE_PRESS;
         input->x = (int)x;
         input->y = (int)y;
+    } else if ((button & 3) == 2) {
+        input->action = ACTION_CONTEXT_MENU;
+        input->x = (int)x;
+        input->y = (int)y;
     } else {
         input->action = ACTION_NONE;
     }
@@ -1286,7 +1631,7 @@ static Action read_escape_sequence(Input *input)
         if (stop_requested) {
             return ACTION_QUIT;
         }
-        return status == 0 ? ACTION_QUIT : ACTION_NONE;
+        return status == 0 ? ACTION_CANCEL : ACTION_NONE;
     }
     if (second != '[' && second != 'O') {
         return ACTION_NONE;
@@ -1484,12 +1829,21 @@ int ui_run_with_options(Node *root, const ScanOptions *options)
 
     while (running && !stop_requested) {
         if (needs_render || resize_requested) {
+            if (resize_requested) {
+                close_context_menu(&ui);
+                close_details(&ui);
+            }
             resize_requested = 0;
             render(&ui);
             needs_render = 0;
         }
         Input input = read_input();
         if (ui.confirm_delete) {
+            /* A menu selection is made on mouse press; ignore its release so
+             * it cannot cancel the confirmation that was just opened. */
+            if (input.action == ACTION_MOUSE_RELEASE) {
+                continue;
+            }
             if (input.action == ACTION_RESIZE || input.action == ACTION_RENDER) {
                 needs_render = 1;
             } else if (input.action == ACTION_YES) {
@@ -1503,10 +1857,41 @@ int ui_run_with_options(Node *root, const ScanOptions *options)
             }
             continue;
         }
+        if (ui.details_open) {
+            if (input.action == ACTION_QUIT) {
+                running = 0;
+            } else if (input.action == ACTION_RESIZE) {
+                close_details(&ui);
+                needs_render = 1;
+            } else if (input.action == ACTION_RENDER) {
+                needs_render = 1;
+            } else if (input.action == ACTION_CANCEL ||
+                       input.action == ACTION_OPEN ||
+                       input.action == ACTION_MOUSE_PRESS ||
+                       input.action == ACTION_CONTEXT_MENU) {
+                close_details(&ui);
+                needs_render = 1;
+            }
+            continue;
+        }
+        if (ui.context_menu_open) {
+            if (input.action == ACTION_QUIT) {
+                running = 0;
+            } else if (input.action == ACTION_RESIZE) {
+                close_context_menu(&ui);
+                needs_render = 1;
+            } else if (input.action == ACTION_RENDER) {
+                needs_render = 1;
+            } else if (handle_context_menu_input(&ui, &input)) {
+                needs_render = 1;
+            }
+            continue;
+        }
         if (input.action != ACTION_MOUSE_PRESS && input.action != ACTION_MOUSE_RELEASE) {
             ui.last_click_valid = 0;
         }
         switch (input.action) {
+        case ACTION_CANCEL:
         case ACTION_QUIT:
             running = 0;
             break;
@@ -1553,10 +1938,7 @@ int ui_run_with_options(Node *root, const ScanOptions *options)
             break;
         case ACTION_DELETE:
             if (ui.selected < ui.current->child_count) {
-                ui.confirm_delete = 1;
-                ui.delete_node = ui.current->children[ui.selected];
-                ui.delete_index = ui.selected;
-                ui.notice[0] = '\0';
+                request_delete(&ui, ui.selected);
             } else {
                 snprintf(ui.notice, sizeof(ui.notice), "no entry selected");
             }
@@ -1574,6 +1956,7 @@ int ui_run_with_options(Node *root, const ScanOptions *options)
             }
             break;
         }
+        case ACTION_CONTEXT_MENU:
         case ACTION_MOUSE_PRESS:
         case ACTION_MOUSE_RELEASE:
         case ACTION_WHEEL_UP:

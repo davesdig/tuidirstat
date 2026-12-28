@@ -19,9 +19,10 @@ typedef struct {
 
 static void print_usage(FILE *stream, const char *program)
 {
-    fprintf(stream, "Usage: %s [-a] [--] [directory]\n", program);
+    fprintf(stream, "Usage: %s [-a] [-q] [--] [directory]\n", program);
     fprintf(stream, "Scan directory and display a WinDirStat-style terminal treemap.\n");
     fprintf(stream, "-a Include virtual filesystem directories such as proc and sysfs.\n");
+    fprintf(stream, "-q, --quiet Skip the splash screen; requires a root directory.\n");
     fprintf(stream, "With no directory, open an interactive folder picker.\n");
 }
 
@@ -53,6 +54,7 @@ int main(int argc, char **argv)
     ScanOptions scan_options;
     int progress_terminal;
     int include_virtual = 0;
+    int quiet = 0;
     int argument = 1;
 
     while (argument < argc) {
@@ -65,11 +67,22 @@ int main(int argc, char **argv)
             ++argument;
             continue;
         }
+        if (strcmp(argv[argument], "-q") == 0 ||
+            strcmp(argv[argument], "--quiet") == 0) {
+            quiet = 1;
+            ++argument;
+            continue;
+        }
         if (strcmp(argv[argument], "-h") == 0 || strcmp(argv[argument], "--help") == 0) {
             print_usage(stdout, argv[0]);
             return 0;
         }
         break;
+    }
+    if (argument >= argc && quiet) {
+        fprintf(stderr, "tuidirstat: quiet mode requires a root directory\n");
+        print_usage(stderr, argv[0]);
+        return 2;
     }
     if (argument < argc) {
         if (argc - argument != 1) {
@@ -94,7 +107,7 @@ int main(int argc, char **argv)
     memset(&progress_display, 0, sizeof(progress_display));
     progress_display.directory = path;
     progress_display.counting = 1;
-    progress_terminal = isatty(STDERR_FILENO);
+    progress_terminal = isatty(STDERR_FILENO) && !quiet;
     if (progress_terminal) {
         splash_start_with_options(&progress_display.splash, path, !include_virtual);
     } else {

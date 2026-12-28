@@ -43,13 +43,16 @@ sanitizers enabled.
 ## Run
 
 ```sh
-./tuidirstat [-a] [--] [directory]
+./tuidirstat [-a] [-q] [--] [directory]
 ```
 
 With a directory argument, that directory is scanned directly. A directory
 beginning with `-` can be passed after `--`, for example `./tuidirstat -- -data`.
-By default, virtual filesystem mount points such as `/proc` and `/sys` are not
-traversed. Use `-a` to include these filesystems. An explicitly selected tmpfs
+Use `-q` (or `--quiet`) to skip the splash screen when a directory is supplied
+on the command line. Quiet mode requires that argument; without one, it reports
+an error instead of opening the picker. By default, virtual filesystem mount
+points such as `/proc` and `/sys` are not traversed. Use `-a` to include these
+filesystems. An explicitly selected tmpfs
 root is still scanned so ordinary `/tmp` trees remain usable; virtual mounts
 below it are skipped. Skipped directories and their contents are omitted from
 the tree and counts, and the splash screen displays a skipping notice unless
@@ -101,6 +104,7 @@ open folders, and the wheel moves the selection.
 | Backspace, Left, or `h` | Go to the parent directory |
 | Mouse click | Select an entry in the list or treemap |
 | Mouse double-click | Select and open a directory |
+| Mouse right-click | Open the entry context menu (Delete or Details) |
 | Mouse hover over legend | Show a description of that legend item |
 | Mouse wheel | Move the selection through the list |
 | `q`, Ctrl-C, or a standalone Escape | Quit |
@@ -110,9 +114,16 @@ The list and treemap always use the same selected entry. Returning to a parent
 directory selects the directory that was just left. Terminal resizing redraws
 the interface.
 
+Right-click a treemap block or list row to select that entry and open a context
+menu. Choose **Delete** or **Details** with the mouse, or use the arrow keys and
+Enter (`d` also chooses Delete). The details popup shows the path, type, size,
+modification time, and
+other metadata; Enter or Escape closes it. Escape also closes the context menu.
+
 Deletion is limited to the selected entry in the current directory; the root
-directory itself cannot be deleted. Press `d` or Delete to show a confirmation
-prompt. Only `y` confirms; any other key cancels. Directories are removed
+directory itself cannot be deleted. Press `d`, Delete, or choose **Delete** from
+the context menu to show a confirmation prompt. Only `y` confirms; any other key
+cancels. Directories are removed
 recursively without following symbolic links, and a symbolic link is removed
 without deleting its target. If deletion fails partway through, the error is
 shown and the current directory is refreshed when possible.
@@ -155,8 +166,10 @@ rectangle coverage, overlap prevention, randomized geometry, and coordinate
 boundaries. Scanner tests also verify progress callback counts, default
 virtual-filesystem skipping, and the `-a` override. The PTY tests verify scan
 feedback and cover keyboard and mouse navigation, Home/End variants, unreadable
-directories, resizing, filename sanitization, deletion confirmation, recursive
-deletion, symlink safety, refresh after external removal, and no-argument folder
+directories, resizing, filename sanitization, deletion confirmation, context
+menus and details popups, recursive deletion, symlink safety, refresh after
+external removal, and no-argument folder
 picking with keyboard, mouse, and path completion. PTY tests also cover the scan
 splash, progress-bar placement and colors, virtual-filesystem notices,
-current-directory progress, and centered logo.
+current-directory progress, centered logo, and quiet-mode splash suppression and
+missing-root errors.

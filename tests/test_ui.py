@@ -16,17 +16,24 @@ import time
 
 BINARY = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./tuidirstat")
 CLICK_FIRST_ROW = b"\x1b[<0;1;13M\x1b[<0;1;13m"
+# With the default 80x24 terminal and one treemap entry, these coordinates
+# select the block and then the Delete/Details rows of its context menu.
+RIGHT_CLICK_FIRST_BLOCK = b"\x1b[<2;2;4M"
+CLICK_CONTEXT_DELETE = b"\x1b[<0;4;5M\x1b[<0;4;5m"
+CLICK_CONTEXT_DETAILS = b"\x1b[<0;4;6M\x1b[<0;4;6m"
 
 
 class Session:
     def __init__(self, root, rows=24, columns=80, no_directory=False,
-                 include_virtual=False):
+                 include_virtual=False, quiet=False):
         self.master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ,
                     struct.pack("HHHH", rows, columns, 0, 0))
         command = [BINARY]
         if include_virtual:
             command.append("-a")
+        if quiet:
+            command.append("-q")
         cwd = None
         if no_directory:
             cwd = root
@@ -282,6 +289,31 @@ def test_virtual_filesystem_notice():
             session.close()
 
 
+def test_quiet_option():
+    with tempfile.TemporaryDirectory(prefix="tuidirstat-quiet-") as root:
+        session = Session(root, quiet=True)
+        try:
+            session.wait_for(b"Legend:")
+            session.drain(0.1)
+            assert b"TUIDirStat | scanning" not in session.output
+            assert b"choose root directory" not in session.output
+        finally:
+            session.close()
+
+        for arguments in (["-q"], ["--quiet"], ["-q", "--"]):
+            result = subprocess.run(
+                [BINARY] + arguments,
+                cwd=root,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=3,
+                check=False)
+            assert result.returncode != 0
+            assert b"quiet mode requires a root directory" in result.stderr
+            assert b"choose root directory" not in result.stdout + result.stderr
+
+
 def test_navigation_and_mouse():
     with tempfile.TemporaryDirectory(prefix="tuidirstat-ui-") as root:
         os.mkdir(os.path.join(root, "sub"))
@@ -434,6 +466,80 @@ def test_delete_confirmation():
                 session.close()
 
 
+def test_context_menu():
+    with tempfile.TemporaryDirectory(prefix="tuidirstat-ui-context-file-") as root:
+        entry = os.path.join(root, "file")
+        write_file(entry, 10)
+        session = Session(root)
+        try:
+            session.wait_for(b"tuidirstat")
+            session.drain(0.2)
+            marked = session.mark()
+            session.send(RIGHT_CLICK_FIRST_BLOCK)
+            session.wait_for(b"Delete", marked)
+            session.wait_for(b"Details", marked)
+            assert "┌".encode() in session.output[marked:]
+            assert "─".encode() in session.output[marked:]
+            assert "┘".encode() in session.output[marked:]
+            assert os.path.exists(entry)
+
+            marked = session.mark()
+            session.send(CLICK_CONTEXT_DETAILS)
+            session.wait_for(b"Path:", marked)
+            session.wait_for(b"Type: Regular file", marked)
+            assert os.fsencode(entry) in session.output[marked:]
+            marked = session.mark()
+            session.send(b"\r")
+            session.wait_for(b"q quit", marked)
+
+            marked = session.mark()
+            session.send(RIGHT_CLICK_FIRST_BLOCK)
+            session.wait_for(b"Delete", marked)
+            marked = session.mark()
+            session.send(CLICK_CONTEXT_DELETE)
+            session.wait_for(b"Delete 'file'?", marked)
+            assert os.path.exists(entry)
+            session.send(b"n")
+            session.wait_for(b"delete cancelled", marked)
+            assert os.path.exists(entry)
+
+            marked = session.mark()
+            session.send(RIGHT_CLICK_FIRST_BLOCK + b"\r")
+            session.wait_for(b"Delete 'file'?", marked)
+            session.send(b"y")
+            session.wait_for(b"deleted 'file'", marked)
+            assert not os.path.exists(entry)
+        finally:
+            session.close()
+
+
+def test_context_menu_directory():
+    with tempfile.TemporaryDirectory(prefix="tuidirstat-ui-context-dir-") as root:
+        directory = os.path.join(root, "dir")
+        os.mkdir(directory)
+        write_file(os.path.join(directory, "nested"), 20)
+        session = Session(root)
+        try:
+            session.wait_for(b"tuidirstat")
+            marked = session.mark()
+            session.send(RIGHT_CLICK_FIRST_BLOCK + b"\x1b[B\r")
+            session.wait_for(b"Type: Directory", marked)
+            session.wait_for(b"Entries: 1", marked)
+            marked = session.mark()
+            session.send(b"\r")
+            session.wait_for(b"q quit", marked)
+
+            marked = session.mark()
+            session.send(RIGHT_CLICK_FIRST_BLOCK + b"\r")
+            session.wait_for(b"Delete directory 'dir' recursively?", marked)
+            assert os.path.exists(directory)
+            session.send(b"y")
+            session.wait_for(b"deleted 'dir'", marked)
+            assert not os.path.exists(directory)
+        finally:
+            session.close()
+
+
 def test_delete_refresh_after_external_removal():
     with tempfile.TemporaryDirectory(prefix="tuidirstat-ui-delete-refresh-") as root:
         entry = os.path.join(root, "file")
@@ -563,10 +669,13 @@ def main():
     test_scan_ctrl_c_after_picker()
     test_splash_centered()
     test_virtual_filesystem_notice()
+    test_quiet_option()
     test_navigation_and_mouse()
     test_home_end_sequences()
     test_unreadable_directory()
     test_delete_confirmation()
+    test_context_menu()
+    test_context_menu_directory()
     test_delete_refresh_after_external_removal()
     test_stale_mouse_after_resize()
     test_filename_sanitization()
