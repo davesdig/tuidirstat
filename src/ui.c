@@ -88,6 +88,7 @@ typedef struct {
 
 typedef struct {
     Node *current;
+    int include_virtual;
     size_t selected;
     size_t list_scroll;
     Rect *rectangles;
@@ -956,7 +957,9 @@ static void remove_child(Node *parent, size_t index)
 static int refresh_current(Ui *ui, char *error, size_t error_size)
 {
     Node *current = ui->current;
-    Node *fresh = scan_directory(current->path, error, error_size);
+    ScanOptions options = {.include_virtual = ui->include_virtual};
+    Node *fresh = scan_directory_with_options(current->path, &options,
+                                               error, error_size);
     Node **old_children;
     size_t old_count;
 
@@ -1434,7 +1437,7 @@ static int install_signal_handlers(void)
     return 0;
 }
 
-int ui_run(Node *root)
+int ui_run_with_options(Node *root, const ScanOptions *options)
 {
     struct termios original;
     struct termios raw;
@@ -1475,6 +1478,7 @@ int ui_run(Node *root)
     resize_requested = 0;
     memset(&ui, 0, sizeof(ui));
     ui.current = root;
+    ui.include_virtual = options != NULL && options->include_virtual;
     ui.hovered_legend = -1;
     fputs("\033[?1049h\033[?25l\033[?1000h\033[?1003h\033[?1006h", stdout);
 
@@ -1587,4 +1591,9 @@ int ui_run(Node *root)
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &original);
     }
     return 0;
+}
+
+int ui_run(Node *root)
+{
+    return ui_run_with_options(root, NULL);
 }

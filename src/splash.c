@@ -14,6 +14,8 @@
 
 static char fallback_logo[] = "  TUIDirStat\n";
 
+#define PROGRESS_BAR_RIGHT_OFFSET 3
+
 static void cursor_to(int row, int column)
 {
     fprintf(stderr, "\033[%d;%dH", row + 1, column + 1);
@@ -292,6 +294,94 @@ static size_t logo_dimensions(const char *logo, size_t length, size_t *line_coun
     return maximum_width;
 }
 
+/* Return the interior bounds of a blank row between two vertical border
+ * characters. ANSI color sequences do not contribute to the column positions. */
+static int logo_blank_interior_bounds(const char *line, size_t length,
+                                      size_t *start, size_t *end)
+{
+    size_t offset = 0;
+    size_t column = 0;
+    size_t first_pipe = SIZE_MAX;
+    size_t second_pipe = SIZE_MAX;
+
+    while (offset < length) {
+        unsigned char byte = (unsigned char)line[offset];
+
+        if (byte == 27 && offset + 1 < length && line[offset + 1] == '[') {
+            offset += 2;
+            while (offset < length) {
+                unsigned char final = (unsigned char)line[offset++];
+
+                if (final >= 0x40 && final <= 0x7e) {
+                    break;
+                }
+            }
+            continue;
+        }
+        ++offset;
+        if (byte < 32 || byte == 127) {
+            continue;
+        }
+        if (byte == '|') {
+            if (first_pipe == SIZE_MAX) {
+                first_pipe = column;
+            } else if (second_pipe == SIZE_MAX) {
+                second_pipe = column;
+            } else {
+                return 0;
+            }
+        } else if (byte != ' ') {
+            return 0;
+        }
+        ++column;
+    }
+    if (first_pipe == SIZE_MAX || second_pipe == SIZE_MAX ||
+        second_pipe <= first_pipe + 1) {
+        return 0;
+    }
+    *start = first_pipe + 1;
+    *end = second_pipe;
+    return 1;
+}
+
+/* Find the lowest blank interior row, which is the natural place for the bar
+ * without covering the logo's text or its bottom border. */
+static size_t find_logo_bar_line(const char *logo, size_t length,
+                                 size_t *interior_start, size_t *interior_end)
+{
+    size_t offset = 0;
+    size_t line_index = 0;
+    size_t candidate = SIZE_MAX;
+
+    *interior_start = 0;
+    *interior_end = 0;
+    while (offset < length) {
+        size_t line_start = offset;
+        size_t line_end;
+        size_t start;
+        size_t end;
+
+        while (offset < length && logo[offset] != '\n') {
+            ++offset;
+        }
+        line_end = offset;
+        if (line_end > line_start && logo[line_end - 1] == '\r') {
+            --line_end;
+        }
+        if (logo_blank_interior_bounds(logo + line_start, line_end - line_start,
+                                       &start, &end)) {
+            candidate = line_index;
+            *interior_start = start;
+            *interior_end = end;
+        }
+        ++line_index;
+        if (offset < length && logo[offset] == '\n') {
+            ++offset;
+        }
+    }
+    return candidate;
+}
+
 typedef struct {
     size_t line_count;
     size_t maximum_width;
@@ -301,6 +391,10 @@ typedef struct {
     int row_offset;
     int terminal_column;
     int line_width;
+    int bar_row;
+    int bar_left;
+    int bar_width;
+    int bar_inside;
     int footer_row;
     int counts_row;
     int footer_left;
@@ -308,8 +402,7 @@ typedef struct {
     int valid;
 } LogoLayout;
 
-/* Lay out the logo and its two-line footer together. The footer starts
- * immediately below the visible logo and uses the logo's visible width. */
+/* Lay out the logo, its optional interior bar, and the counts below it. */
 static void calculate_logo_layout(const Splash *splash, LogoLayout *layout)
 {
     int rows = splash->rows > 0 ? splash->rows : 24;
@@ -317,10 +410,16 @@ static void calculate_logo_layout(const Splash *splash, LogoLayout *layout)
     size_t available_rows;
     size_t logo_rows;
     size_t block_height;
+    size_t bar_source_line;
+    size_t interior_start;
+    size_t interior_end;
+    size_t visible_source_width;
+    size_t visible_source_end;
     int logo_width;
 
     memset(layout, 0, sizeof(*layout));
     layout->row_offset = 2;
+    layout->bar_row = -1;
     layout->footer_row = rows - 2;
     layout->counts_row = rows - 1;
     layout->footer_width = columns;
@@ -343,10 +442,15 @@ static void calculate_logo_layout(const Splash *splash, LogoLayout *layout)
     if (layout->line_count == 0 || layout->maximum_width == 0) {
         return;
     }
+    bar_source_line = find_logo_bar_line(splash->logo, splash->logo_length,
+                                         &interior_start, &interior_end);
 
     if (layout->line_count > logo_rows) {
         layout->visible_lines = logo_rows;
-        layout->first_line = (layout->line_count - logo_rows) / 2;
+        /* Keep the bottom border and its interior bar row visible. */
+        layout->first_line = bar_source_line != SIZE_MAX ?
+                             layout->line_count - logo_rows :
+                             (layout->line_count - logo_rows) / 2;
         layout->row_offset = 2;
     } else {
         layout->visible_lines = layout->line_count;
@@ -364,27 +468,64 @@ static void calculate_logo_layout(const Splash *splash, LogoLayout *layout)
         layout->terminal_column = 0;
         logo_width = columns;
     }
-    layout->footer_row = layout->row_offset + (int)layout->visible_lines;
-    layout->counts_row = layout->footer_row + 1;
     layout->footer_left = layout->terminal_column;
     layout->footer_width = logo_width;
+
+    visible_source_width = layout->maximum_width <= (size_t)columns ?
+                           layout->maximum_width : (size_t)columns;
+    visible_source_end = layout->source_skip + visible_source_width;
+    if (bar_source_line != SIZE_MAX &&
+        bar_source_line >= layout->first_line &&
+        bar_source_line < layout->first_line + layout->visible_lines &&
+        layout->first_line + layout->visible_lines >= layout->line_count &&
+        layout->source_skip <= interior_start - 1 &&
+        visible_source_end >= interior_end + 1) {
+        layout->bar_row = layout->row_offset +
+                          (int)(bar_source_line - layout->first_line);
+        layout->bar_left = layout->terminal_column +
+                           (int)(interior_start - layout->source_skip);
+        layout->bar_width = (int)(interior_end - interior_start);
+        layout->bar_inside = 1;
+        layout->counts_row = layout->row_offset + (int)layout->visible_lines;
+        layout->footer_row = -1;
+    } else {
+        layout->footer_row = layout->row_offset + (int)layout->visible_lines;
+        layout->counts_row = layout->footer_row + 1;
+    }
     layout->valid = 1;
 }
 
-static void write_centered_text(int row, int left, int width, const char *text)
+static void write_centered_text(int row, int left, int width, const char *text,
+                                int right_offset)
 {
     size_t length;
     int padding = 0;
 
-    if (row < 0 || width <= 0) {
+    if (row < 0 || width <= 0 || right_offset < 0 || right_offset >= width) {
         return;
     }
     length = strlen(text);
     if (length < (size_t)width) {
         padding = (int)(((size_t)width - length) / 2);
     }
-    cursor_to(row, left + padding);
-    write_clipped(text, width - padding);
+    if (padding + right_offset >= width) {
+        return;
+    }
+    cursor_to(row, left + padding + right_offset);
+    write_clipped(text, width - padding - right_offset);
+}
+
+static void clear_region(int row, int left, int width)
+{
+    int column;
+
+    if (row < 0 || width <= 0) {
+        return;
+    }
+    cursor_to(row, left);
+    for (column = 0; column < width; ++column) {
+        fputc(' ', stderr);
+    }
 }
 
 typedef struct {
@@ -441,6 +582,7 @@ static void render_progress(Splash *splash, const char *current_directory,
     size_t percentage;
     size_t i;
     int bar_cells = 10;
+    int bar_area_width;
     int counts_left;
     int counts_width;
     LogoLayout layout;
@@ -452,9 +594,10 @@ static void render_progress(Splash *splash, const char *current_directory,
         current_directory = "";
     }
     calculate_logo_layout(splash, &layout);
+    bar_area_width = layout.bar_inside ? layout.bar_width : layout.footer_width;
     percentage = splash_percentage(entries, total_entries, counting, complete);
-    if (layout.footer_width < bar_cells + 7) {
-        bar_cells = layout.footer_width - 7;
+    if (bar_area_width < bar_cells + 7) {
+        bar_cells = bar_area_width - 7;
         if (bar_cells < 1) {
             bar_cells = 1;
         }
@@ -476,18 +619,21 @@ static void render_progress(Splash *splash, const char *current_directory,
         snprintf(counts_line, sizeof(counts_line), "%zu entries | %zu directories",
                  entries, directories);
     }
-    counts_left = layout.footer_left;
-    counts_width = layout.footer_width;
-    if (counts_width <= 0 ||
-        (strlen(counts_line) > (size_t)counts_width && counts_width < splash->columns)) {
-        counts_left = 0;
-        counts_width = splash->columns;
-    }
+    /* Counts live outside the logo border and may use the full terminal. */
+    counts_left = 0;
+    counts_width = splash->columns;
 
     if (splash->rows > 0) {
+        const char *title = "TUIDirStat | scanning";
+
+        if (splash->skip_virtual) {
+            title = splash->columns >= 60 ?
+                    "TUIDirStat | scanning | skipping virtual FS (-a includes)" :
+                    "TUIDirStat | skip virtual FS (-a)";
+        }
         cursor_to(0, 0);
         fputs("\033[K", stderr);
-        write_clipped("TUIDirStat | scanning", splash->columns);
+        write_clipped(title, splash->columns);
     }
     if (splash->rows > 1) {
         cursor_to(1, 0);
@@ -497,18 +643,26 @@ static void render_progress(Splash *splash, const char *current_directory,
             write_clipped(current_directory, splash->columns - 10);
         }
     }
-    if (layout.footer_row >= 0 && layout.footer_row < splash->rows) {
+    if (layout.bar_inside && layout.bar_row >= 0 && layout.bar_row < splash->rows) {
+        /* Clear only the interior, preserving both vertical border characters. */
+        clear_region(layout.bar_row, layout.bar_left, layout.bar_width);
+        write_progress_color(percentage);
+        write_centered_text(layout.bar_row, layout.bar_left,
+                            layout.bar_width, bar_line, PROGRESS_BAR_RIGHT_OFFSET);
+        fputs("\033[0m", stderr);
+    } else if (layout.footer_row >= 0 && layout.footer_row < splash->rows) {
+        /* A narrow or very short terminal may not show the complete border. */
         cursor_to(layout.footer_row, 0);
         fputs("\033[K", stderr);
         write_progress_color(percentage);
         write_centered_text(layout.footer_row, layout.footer_left,
-                            layout.footer_width, bar_line);
+                            layout.footer_width, bar_line, PROGRESS_BAR_RIGHT_OFFSET);
         fputs("\033[0m", stderr);
     }
     if (layout.counts_row >= 0 && layout.counts_row < splash->rows) {
         cursor_to(layout.counts_row, 0);
         fputs("\033[K", stderr);
-        write_centered_text(layout.counts_row, counts_left, counts_width, counts_line);
+        write_centered_text(layout.counts_row, counts_left, counts_width, counts_line, 0);
     }
     fflush(stderr);
 }
@@ -554,9 +708,9 @@ static void redraw_splash(Splash *splash, const char *current_directory,
                           size_t total_entries, size_t animation_step, int complete)
 {
     fputs("\033[0m\033[H\033[2J", stderr);
+    draw_logo(splash);
     render_progress(splash, current_directory, entries, directories,
                     counting, total_entries, animation_step, complete);
-    draw_logo(splash);
     fflush(stderr);
 }
 
@@ -576,13 +730,14 @@ static void close_splash(Splash *splash)
     splash->logo_owned = 0;
 }
 
-void splash_start(Splash *splash, const char *root)
+void splash_start_with_options(Splash *splash, const char *root, int skip_virtual)
 {
     if (splash == NULL) {
         return;
     }
     memset(splash, 0, sizeof(*splash));
     splash->root = root;
+    splash->skip_virtual = skip_virtual != 0;
     terminal_size(splash);
     splash->logo = load_logo(&splash->logo_length);
     if (splash->logo == NULL) {
@@ -594,6 +749,11 @@ void splash_start(Splash *splash, const char *root)
     splash->active = 1;
     setlocale(LC_CTYPE, "");
     redraw_splash(splash, root, 0, 0, 1, 0, 0, 0);
+}
+
+void splash_start(Splash *splash, const char *root)
+{
+    splash_start_with_options(splash, root, 0);
 }
 
 void splash_update(Splash *splash, const char *current_directory,

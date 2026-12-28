@@ -19,11 +19,14 @@ CLICK_FIRST_ROW = b"\x1b[<0;1;13M\x1b[<0;1;13m"
 
 
 class Session:
-    def __init__(self, root, rows=24, columns=80, no_directory=False):
+    def __init__(self, root, rows=24, columns=80, no_directory=False,
+                 include_virtual=False):
         self.master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ,
                     struct.pack("HHHH", rows, columns, 0, 0))
         command = [BINARY]
+        if include_virtual:
+            command.append("-a")
         cwd = None
         if no_directory:
             cwd = root
@@ -205,31 +208,76 @@ def test_scan_ctrl_c_after_picker():
 
 
 def test_splash_centered():
-    with tempfile.TemporaryDirectory(prefix="tuidirstat-splash-center-") as root:
-        session = Session(root, rows=40, columns=100)
-        try:
-            session.wait_for(b"TUIDirStat")
-            session.drain(0.2)
-            logo_path = os.path.join(os.path.dirname(BINARY), "logo-ascii-color.txt")
-            with open(logo_path, "rb") as stream:
-                logo = stream.read().decode("ascii")
-            lines = [re.sub(r"\x1b\[[0-9;]*m", "", line)
-                     for line in logo.splitlines()]
-            width = max(len(line) for line in lines)
-            logo_top = 2 + (40 - 2 - (len(lines) + 2)) // 2
-            row = logo_top + 1
-            column = (100 - width) // 2 + 1
-            expected = ("\x1b[%d;%dH" % (row, column)).encode()
-            assert expected in session.output
+    logo_path = os.path.join(os.path.dirname(BINARY), "logo-ascii-color.txt")
+    with open(logo_path, "rb") as stream:
+        logo = stream.read().decode("ascii")
+    lines = [re.sub(r"\x1b\[[0-9;]*m", "", line)
+             for line in logo.splitlines()]
+    width = max(len(line) for line in lines)
+    bar_source = max(index for index, line in enumerate(lines)
+                     if line.count("|") == 2 and not line.strip(" |"))
+    pipes = [index for index, character in enumerate(lines[bar_source])
+             if character == "|"]
+    interior_start = pipes[0] + 1
+    interior_end = pipes[1]
 
-            # The bar is directly below the logo and centered to its width.
-            bar_text = "[----------]   0%"
-            bar_row = logo_top + len(lines) + 1
-            bar_column = (100 - width) // 2 + (width - len(bar_text)) // 2 + 1
-            expected_bar = ("\x1b[%d;%dH" % (bar_row, bar_column)).encode()
-            assert expected_bar in session.output
-            assert b"\x1b[38;2;138;90;54m" in session.output
-            assert b"\x1b[38;2;76;175;80m" in session.output
+    for rows, columns in ((40, 100), (24, 80)):
+        with tempfile.TemporaryDirectory(prefix="tuidirstat-splash-center-") as root:
+            session = Session(root, rows=rows, columns=columns)
+            try:
+                session.wait_for(b"TUIDirStat")
+                session.drain(0.2)
+                available_rows = rows - 2
+                logo_rows = available_rows - 2
+                if len(lines) > logo_rows:
+                    # The bottom border is retained when vertical cropping is needed.
+                    first_line = len(lines) - logo_rows
+                    visible_lines = logo_rows
+                    logo_top = 2
+                else:
+                    first_line = 0
+                    visible_lines = len(lines)
+                    logo_top = 2 + (available_rows - (len(lines) + 2)) // 2
+                logo_left = (columns - width) // 2
+                row = logo_top + 1
+                column = logo_left + 1
+                expected = ("\x1b[%d;%dH" % (row, column)).encode()
+                assert expected in session.output
+
+                # The bar overlays the blank interior row, three columns right of center.
+                bar_text = "[----------]   0%"
+                bar_row = logo_top + bar_source - first_line + 1
+                bar_left = logo_left + interior_start
+                bar_width = interior_end - interior_start
+                bar_column = bar_left + (bar_width - len(bar_text)) // 2 + 3 + 1
+                expected_bar = ("\x1b[%d;%dH" % (bar_row, bar_column)).encode()
+                assert expected_bar in session.output
+                counts_row = logo_top + visible_lines + 1
+                assert counts_row > bar_row
+                expected_counts = ("\x1b[%d;1H\x1b[K" % counts_row).encode()
+                assert expected_counts in session.output
+                assert b"\x1b[38;2;138;90;54m" in session.output
+                assert b"\x1b[38;2;76;175;80m" in session.output
+            finally:
+                session.close()
+
+
+def test_virtual_filesystem_notice():
+    with tempfile.TemporaryDirectory(prefix="tuidirstat-virtual-notice-") as root:
+        session = Session(root)
+        try:
+            session.wait_for(b"Scanning: ")
+            session.drain(0.1)
+            assert b"skipping virtual FS" in session.output
+        finally:
+            session.close()
+
+        session = Session(root, include_virtual=True)
+        try:
+            session.wait_for(b"Scanning: ")
+            session.drain(0.1)
+            assert b"skipping virtual FS" not in session.output
+            assert b"skip virtual FS" not in session.output
         finally:
             session.close()
 
@@ -514,6 +562,7 @@ def main():
     test_picker_mouse()
     test_scan_ctrl_c_after_picker()
     test_splash_centered()
+    test_virtual_filesystem_notice()
     test_navigation_and_mouse()
     test_home_end_sequences()
     test_unreadable_directory()

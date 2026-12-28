@@ -20,6 +20,7 @@ typedef struct Node {
     NodeType type;
     dev_t dev;
     ino_t ino;
+    unsigned long filesystem_type;
     uint64_t total_size;
     time_t modification_time;
     int modification_time_valid;
@@ -49,6 +50,11 @@ typedef void (*ScanProgressCallbackEx)(size_t entries_scanned,
                                        const char *current_directory,
                                        void *user_data);
 
+typedef struct {
+    /* Include virtual filesystem mount points instead of skipping them. */
+    int include_virtual;
+} ScanOptions;
+
 Node *scan_directory(const char *path, char *error, size_t error_size);
 /* Scan with periodic progress notifications. The callback is invoked initially,
  * periodically during traversal, and once more before returning. */
@@ -64,6 +70,24 @@ Node *scan_directory_with_progress_ex(const char *path,
                                       size_t error_size,
                                       ScanProgressCallbackEx callback,
                                       void *user_data);
+/* Options variants allow callers to include virtual filesystems with -a.
+ * The existing entry points retain the default skipping behavior. */
+Node *scan_directory_with_options(const char *path,
+                                  const ScanOptions *options,
+                                  char *error,
+                                  size_t error_size);
+Node *scan_directory_with_progress_options(const char *path,
+                                           const ScanOptions *options,
+                                           char *error,
+                                           size_t error_size,
+                                           ScanProgressCallback callback,
+                                           void *user_data);
+Node *scan_directory_with_progress_ex_options(const char *path,
+                                              const ScanOptions *options,
+                                              char *error,
+                                              size_t error_size,
+                                              ScanProgressCallbackEx callback,
+                                              void *user_data);
 void node_free(Node *node);
 /* Sort a directory tree iteratively. Returns 0 on success and -1 on allocation
  * failure. */

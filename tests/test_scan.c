@@ -9,6 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
+#include <linux/magic.h>
 #include <unistd.h>
 
 #define CHECK(condition)                                                        \
@@ -205,6 +207,15 @@ int main(void)
     node_free(tree);
 
     {
+        ScanOptions options = {.include_virtual = 1};
+
+        tree = scan_directory_with_options(root, &options, error, sizeof(error));
+        CHECK(tree != NULL);
+        CHECK(tree->child_count == 6);
+        node_free(tree);
+    }
+
+    {
         DetailedProgressCapture detailed = {0};
 
         CHECK(snprintf(path, sizeof(path), "%s/", root) > 0);
@@ -229,6 +240,24 @@ int main(void)
     CHECK(error[0] != '\0');
     CHECK(snprintf(path, sizeof(path), "%s/root-link/", base) > 0);
     CHECK(scan_directory(path, error, sizeof(error)) == NULL);
+
+    {
+        struct statfs filesystem_status;
+
+        if (statfs("/proc", &filesystem_status) == 0 &&
+            (unsigned long)filesystem_status.f_type == (unsigned long)PROC_SUPER_MAGIC) {
+            ScanOptions options = {.include_virtual = 1};
+
+            CHECK(scan_directory("/proc", error, sizeof(error)) == NULL);
+            CHECK(strstr(error, "virtual filesystem") != NULL);
+            CHECK(strstr(error, "-a") != NULL);
+            CHECK(scan_directory("/proc/self/fd", error, sizeof(error)) == NULL);
+            tree = scan_directory_with_options("/proc/self/fd", &options,
+                                               error, sizeof(error));
+            CHECK(tree != NULL);
+            node_free(tree);
+        }
+    }
 
     if (geteuid() != 0) {
         char locked[512];

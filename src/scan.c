@@ -5,14 +5,26 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/magic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <time.h>
 #include <unistd.h>
 
 #define SCAN_MAX_DEPTH 1024
+
+#ifndef DEVTMPFS_MAGIC
+#define DEVTMPFS_MAGIC 0x1373704
+#endif
+#ifndef MQUEUE_MAGIC
+#define MQUEUE_MAGIC 0x19800202
+#endif
+#ifndef FUSE_CTL_SUPER_MAGIC
+#define FUSE_CTL_SUPER_MAGIC 0x6174796c
+#endif
 
 typedef struct Ancestor {
     dev_t dev;
@@ -31,6 +43,7 @@ typedef struct {
     ScanProgressCallbackEx detailed_callback;
     void *user_data;
     const char *current_directory;
+    int include_virtual;
     size_t entries;
     size_t directories;
     struct timespec last_update;
@@ -48,6 +61,59 @@ static void set_errno_error(char *error, size_t error_size, int error_number)
     if (error != NULL && error_size > 0) {
         snprintf(error, error_size, "%s", strerror(error_number));
     }
+}
+
+static int is_virtual_filesystem(unsigned long type)
+{
+    switch (type) {
+    case PROC_SUPER_MAGIC:
+    case SYSFS_MAGIC:
+    case TMPFS_MAGIC:
+    case DEVTMPFS_MAGIC:
+    case CGROUP_SUPER_MAGIC:
+    case CGROUP2_SUPER_MAGIC:
+    case DEBUGFS_MAGIC:
+    case TRACEFS_MAGIC:
+    case SECURITYFS_MAGIC:
+    case CONFIGFS_MAGIC:
+    case PSTOREFS_MAGIC:
+    case EFIVARFS_MAGIC:
+    case BINFMTFS_MAGIC:
+    case DEVPTS_SUPER_MAGIC:
+    case FUTEXFS_SUPER_MAGIC:
+    case NSFS_MAGIC:
+    case BPF_FS_MAGIC:
+    case RAMFS_MAGIC:
+    case HUGETLBFS_MAGIC:
+    case MQUEUE_MAGIC:
+    case FUSE_CTL_SUPER_MAGIC:
+    case BDEVFS_MAGIC:
+    case PIPEFS_MAGIC:
+    case SOCKFS_MAGIC:
+    case ANON_INODE_FS_MAGIC:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int should_skip_virtual_directory(const ScanProgress *progress,
+                                         const Node *parent,
+                                         const struct stat *status,
+                                         unsigned long filesystem_type)
+{
+    if (progress->include_virtual || !is_virtual_filesystem(filesystem_type)) {
+        return 0;
+    }
+    if (parent == NULL) {
+        /* An explicitly selected tmpfs root remains useful for ordinary /tmp
+         * scans. Other virtual roots are skipped unless -a is supplied. */
+        return filesystem_type != (unsigned long)TMPFS_MAGIC;
+    }
+    /* A mount point changes either the device or filesystem type. Directories
+     * within an already accepted virtual root do not get skipped again. */
+    return status->st_dev != parent->dev ||
+           filesystem_type != parent->filesystem_type;
 }
 
 static void close_owned_lookup(int fd, int owned)
@@ -309,11 +375,15 @@ static Node *scan_node(const char *path,
                        ScanProgress *progress,
                        char *error,
                        size_t error_size,
-                       int *fatal_error)
+                       int *fatal_error,
+                       int *skipped)
 {
     struct stat status;
     Node *node = new_node(path, name, parent);
 
+    if (skipped != NULL) {
+        *skipped = 0;
+    }
     if (node == NULL) {
         close_owned_lookup(lookup_fd, owns_lookup_fd);
         set_error(error, error_size, "out of memory");
@@ -329,17 +399,13 @@ static Node *scan_node(const char *path,
         mark_scan_error(node, saved_errno);
         return node;
     }
-    progress_visit(progress,
-                   S_ISDIR(status.st_mode),
-                   S_ISDIR(status.st_mode) ? path :
-                       (parent != NULL ? parent->path : path));
-
     node->dev = status.st_dev;
     node->ino = status.st_ino;
     node->modification_time = status.st_mtime;
     node->modification_time_valid = 1;
 
     if (!S_ISDIR(status.st_mode)) {
+        progress_visit(progress, 0, parent != NULL ? parent->path : path);
         close_owned_lookup(lookup_fd, owns_lookup_fd);
         if (S_ISREG(status.st_mode)) {
             node->type = NODE_FILE;
@@ -357,6 +423,7 @@ static Node *scan_node(const char *path,
 
     node->type = NODE_DIRECTORY;
     if (depth >= SCAN_MAX_DEPTH) {
+        progress_visit(progress, 1, path);
         close_owned_lookup(lookup_fd, owns_lookup_fd);
         mark_scan_error(node, ENAMETOOLONG);
         return node;
@@ -366,6 +433,7 @@ static Node *scan_node(const char *path,
                               O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (directory_fd < 0) {
         int saved_errno = errno;
+        progress_visit(progress, 1, path);
         close_owned_lookup(lookup_fd, owns_lookup_fd);
         mark_scan_error(node, saved_errno);
         return node;
@@ -374,12 +442,14 @@ static Node *scan_node(const char *path,
     struct stat opened_status;
     if (fstat(directory_fd, &opened_status) != 0) {
         int saved_errno = errno;
+        progress_visit(progress, 1, path);
         close(directory_fd);
         close_owned_lookup(lookup_fd, owns_lookup_fd);
         mark_scan_error(node, saved_errno);
         return node;
     }
     if (opened_status.st_dev != status.st_dev || opened_status.st_ino != status.st_ino) {
+        progress_visit(progress, 1, path);
         close(directory_fd);
         close_owned_lookup(lookup_fd, owns_lookup_fd);
         mark_scan_error(node, ESTALE);
@@ -387,6 +457,31 @@ static Node *scan_node(const char *path,
     }
     node->dev = opened_status.st_dev;
     node->ino = opened_status.st_ino;
+
+    {
+        struct statfs filesystem_status;
+
+        if (fstatfs(directory_fd, &filesystem_status) == 0) {
+            unsigned long filesystem_type = (unsigned long)filesystem_status.f_type;
+
+            node->filesystem_type = filesystem_type;
+            if (should_skip_virtual_directory(progress, parent, &status,
+                                              filesystem_type)) {
+                close(directory_fd);
+                close_owned_lookup(lookup_fd, owns_lookup_fd);
+                if (parent == NULL) {
+                    set_error(error, error_size,
+                              "virtual filesystem skipped; use -a to include");
+                }
+                if (skipped != NULL) {
+                    *skipped = 1;
+                }
+                node_free(node);
+                return NULL;
+            }
+        }
+    }
+    progress_visit(progress, 1, path);
 
     for (const Ancestor *ancestor = ancestors; ancestor != NULL; ancestor = ancestor->parent) {
         if (ancestor->dev == opened_status.st_dev && ancestor->ino == opened_status.st_ino) {
@@ -465,6 +560,7 @@ static Node *scan_node(const char *path,
             return NULL;
         }
 
+        int child_skipped = 0;
         Node *child = scan_node(child_path,
                                 names.items[i],
                                 root_fd,
@@ -478,11 +574,15 @@ static Node *scan_node(const char *path,
                                 progress,
                                 error,
                                 error_size,
-                                fatal_error);
+                                fatal_error,
+                                &child_skipped);
         free(child_path);
         free(child_relative);
         /* scan_node() owns and closes parent_fd on every return path. */
         if (child == NULL) {
+            if (child_skipped) {
+                continue;
+            }
             name_list_free(&names);
             node_free(node);
             return NULL;
@@ -576,7 +676,8 @@ static Node *scan_directory_impl(const char *path,
                            progress,
                            error,
                            error_size,
-                           &fatal_error);
+                           &fatal_error,
+                           NULL);
     close(root_fd);
     free(normalized_path);
     if (root == NULL) {
@@ -600,6 +701,7 @@ static Node *scan_directory_impl(const char *path,
 }
 
 static Node *scan_directory_with_callbacks(const char *path,
+                                           const ScanOptions *options,
                                            char *error,
                                            size_t error_size,
                                            ScanProgressCallback callback,
@@ -613,6 +715,7 @@ static Node *scan_directory_with_callbacks(const char *path,
     progress.callback = callback;
     progress.detailed_callback = detailed_callback;
     progress.user_data = user_data;
+    progress.include_virtual = options != NULL && options->include_virtual;
     progress.current_directory = path;
     progress_emit(&progress);
     root = scan_directory_impl(path, error, error_size, &progress);
@@ -629,7 +732,7 @@ Node *scan_directory_with_progress(const char *path,
                                    ScanProgressCallback callback,
                                    void *user_data)
 {
-    return scan_directory_with_callbacks(path, error, error_size,
+    return scan_directory_with_callbacks(path, NULL, error, error_size,
                                          callback, NULL, user_data);
 }
 
@@ -639,8 +742,39 @@ Node *scan_directory_with_progress_ex(const char *path,
                                       ScanProgressCallbackEx callback,
                                       void *user_data)
 {
-    return scan_directory_with_callbacks(path, error, error_size,
+    return scan_directory_with_callbacks(path, NULL, error, error_size,
                                          NULL, callback, user_data);
+}
+
+Node *scan_directory_with_progress_options(const char *path,
+                                           const ScanOptions *options,
+                                           char *error,
+                                           size_t error_size,
+                                           ScanProgressCallback callback,
+                                           void *user_data)
+{
+    return scan_directory_with_callbacks(path, options, error, error_size,
+                                         callback, NULL, user_data);
+}
+
+Node *scan_directory_with_progress_ex_options(const char *path,
+                                              const ScanOptions *options,
+                                              char *error,
+                                              size_t error_size,
+                                              ScanProgressCallbackEx callback,
+                                              void *user_data)
+{
+    return scan_directory_with_callbacks(path, options, error, error_size,
+                                         NULL, callback, user_data);
+}
+
+Node *scan_directory_with_options(const char *path,
+                                  const ScanOptions *options,
+                                  char *error,
+                                  size_t error_size)
+{
+    return scan_directory_with_progress_options(path, options, error, error_size,
+                                                NULL, NULL);
 }
 
 Node *scan_directory(const char *path, char *error, size_t error_size)

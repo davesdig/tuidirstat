@@ -19,8 +19,9 @@ typedef struct {
 
 static void print_usage(FILE *stream, const char *program)
 {
-    fprintf(stream, "Usage: %s [--] [directory]\n", program);
+    fprintf(stream, "Usage: %s [-a] [--] [directory]\n", program);
     fprintf(stream, "Scan directory and display a WinDirStat-style terminal treemap.\n");
+    fprintf(stream, "-a Include virtual filesystem directories such as proc and sysfs.\n");
     fprintf(stream, "With no directory, open an interactive folder picker.\n");
 }
 
@@ -49,13 +50,34 @@ int main(int argc, char **argv)
     Node *root;
     int result;
     ProgressDisplay progress_display;
+    ScanOptions scan_options;
     int progress_terminal;
+    int include_virtual = 0;
+    int argument = 1;
 
-    if (argc == 2 && (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) {
-        print_usage(stdout, argv[0]);
-        return 0;
+    while (argument < argc) {
+        if (strcmp(argv[argument], "--") == 0) {
+            ++argument;
+            break;
+        }
+        if (strcmp(argv[argument], "-a") == 0) {
+            include_virtual = 1;
+            ++argument;
+            continue;
+        }
+        if (strcmp(argv[argument], "-h") == 0 || strcmp(argv[argument], "--help") == 0) {
+            print_usage(stdout, argv[0]);
+            return 0;
+        }
+        break;
     }
-    if (argc == 1 || (argc == 2 && strcmp(argv[1], "--") == 0)) {
+    if (argument < argc) {
+        if (argc - argument != 1) {
+            print_usage(stderr, argv[0]);
+            return 2;
+        }
+        path = argv[argument];
+    } else {
         int pick_result = picker_run(picked_path, sizeof(picked_path), error, sizeof(error));
 
         if (pick_result == 1) {
@@ -66,31 +88,26 @@ int main(int argc, char **argv)
             return 1;
         }
         path = picked_path;
-    } else if (argc == 2) {
-        path = argv[1];
-    } else if (argc == 3 && strcmp(argv[1], "--") == 0) {
-        path = argv[2];
-    } else {
-        print_usage(stderr, argv[0]);
-        return 2;
     }
+    scan_options.include_virtual = include_virtual;
 
     memset(&progress_display, 0, sizeof(progress_display));
     progress_display.directory = path;
     progress_display.counting = 1;
     progress_terminal = isatty(STDERR_FILENO);
     if (progress_terminal) {
-        splash_start(&progress_display.splash, path);
+        splash_start_with_options(&progress_display.splash, path, !include_virtual);
     } else {
+        if (!include_virtual) {
+            fprintf(stderr, "Skipping virtual filesystems (use -a to include)\n");
+        }
         fprintf(stderr, "Scanning: %s\nCounting entries...\n", path);
     }
 
     /* The first pass establishes a denominator for a real percentage. */
-    count_tree = scan_directory_with_progress_ex(path,
-                                                  error,
-                                                  sizeof(error),
-                                                  show_scan_progress,
-                                                  &progress_display);
+    count_tree = scan_directory_with_progress_ex_options(
+        path, &scan_options, error, sizeof(error), show_scan_progress,
+        &progress_display);
     if (count_tree == NULL) {
         if (progress_terminal) {
             splash_abort(&progress_display.splash);
@@ -106,11 +123,9 @@ int main(int argc, char **argv)
     if (!progress_terminal) {
         fprintf(stderr, "Scanning: %s (%zu entries)\n", path, progress_display.total_entries);
     }
-    root = scan_directory_with_progress_ex(path,
-                                            error,
-                                            sizeof(error),
-                                            show_scan_progress,
-                                            &progress_display);
+    root = scan_directory_with_progress_ex_options(
+        path, &scan_options, error, sizeof(error), show_scan_progress,
+        &progress_display);
     if (progress_terminal) {
         if (root != NULL) {
             splash_complete(&progress_display.splash, path,
@@ -123,7 +138,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "%s: %s\n", path, error);
         return 1;
     }
-    result = ui_run(root);
+    result = ui_run_with_options(root, &scan_options);
     node_free(root);
     return result == 0 ? 0 : 1;
 }

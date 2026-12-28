@@ -43,32 +43,40 @@ sanitizers enabled.
 ## Run
 
 ```sh
-./tuidirstat [directory]
+./tuidirstat [-a] [--] [directory]
 ```
 
 With a directory argument, that directory is scanned directly. A directory
 beginning with `-` can be passed after `--`, for example `./tuidirstat -- -data`.
-The input and output must be attached to a terminal. The interface needs at
-least 20 columns by 8 rows. While scanning, a splash screen shows the
-TUIDirStat logo from `logo-ascii-color.txt`, the current directory being visited,
-and live entry/directory counts. The logo is centered in the splash area below
-the title and current-directory header, with centered cropping on smaller
-terminals. The progress bar sits directly below the logo and is centered within
-its visible width, with the counts directly underneath. The bar is brown at 0%,
-transitions through orange,
-yellow, and light green, and is green at 100%. The splash is redrawn when the
-terminal is resized during scanning. It is loaded from the working directory or
-next to the executable. Periodic directory and count refreshes are throttled to
-one update every 100 ms; initial and final notifications are still emitted. A
-first pass counts the entries; a second pass then shows a determinate 0–100%
-progress bar. The bar remains below 100% until the second scan finishes
-successfully. Filesystem changes between passes can make the percentage
-approximate. Final counts are shown before the interactive interface opens.
-Ctrl+C terminates an in-progress scan.
+By default, virtual filesystem mount points such as `/proc` and `/sys` are not
+traversed. Use `-a` to include these filesystems. An explicitly selected tmpfs
+root is still scanned so ordinary `/tmp` trees remain usable; virtual mounts
+below it are skipped. Skipped directories and their contents are omitted from
+the tree and counts, and the splash screen displays a skipping notice unless
+`-a` is used. Interface refreshes use the same setting. The input and output
+must be attached to a terminal. The interface needs at least 20 columns by 8
+rows. While scanning, a splash screen shows the TUIDirStat logo from
+`logo-ascii-color.txt`, the current directory being visited, and live
+entry/directory counts. The logo is centered in the splash area below the title
+and current-directory header, with cropping on smaller terminals. Vertical
+cropping retains the bottom border when possible. When the border is visible,
+the progress bar is centered on its blank interior row just above that border
+with a three-column right offset; counts remain outside below the logo. On very
+narrow terminals, the bar falls back below the logo. The bar is brown at 0%,
+transitions through orange, yellow, and light green, and is green at 100%. The
+splash is redrawn when the terminal is resized during scanning. It is loaded
+from the working directory or next to the executable. Periodic directory and
+count refreshes are throttled to one update every 100 ms; initial and final
+notifications are still emitted. A first pass counts the entries; a second pass
+then shows a determinate 0–100% progress bar. The bar remains below 100% until
+the second scan finishes successfully. Filesystem changes between passes can
+make the percentage approximate. Final counts are shown before the interactive
+interface opens. Ctrl+C terminates an in-progress scan.
 
 If no directory is supplied (including a bare `--`), the program opens a folder
-picker instead of scanning the current directory immediately. The picker starts
-in the current working directory and lists subdirectories. Use the arrow keys or
+picker instead of scanning the current directory immediately. The `-a` option
+also applies when using the picker. The picker starts in the current working
+directory and lists subdirectories. Use the arrow keys or
 `j`/`k` to browse, Right/`l` or a mouse double-click to enter a folder, and
 Backspace/Left/`h` to go to its parent. Enter or the **Select root** button chooses
 the highlighted subdirectory (or the current directory when the parent row is
@@ -144,9 +152,11 @@ The tests cover logical and sparse file sizes, hidden entries, sorting,
 symlinks (including a symlink passed with a trailing slash), unreadable
 children when running unprivileged, treemap ordering, zero-sized entries,
 rectangle coverage, overlap prevention, randomized geometry, and coordinate
-boundaries. Scanner tests also verify progress callback counts. The PTY tests
-verify scan feedback and cover keyboard and mouse navigation, Home/End variants,
-unreadable directories, resizing, filename sanitization, deletion confirmation,
-recursive deletion, symlink safety, refresh after external removal, and no-argument
-folder picking with keyboard, mouse, and path completion. PTY tests also cover the
-scan splash, current-directory progress, and centered logo.
+boundaries. Scanner tests also verify progress callback counts, default
+virtual-filesystem skipping, and the `-a` override. The PTY tests verify scan
+feedback and cover keyboard and mouse navigation, Home/End variants, unreadable
+directories, resizing, filename sanitization, deletion confirmation, recursive
+deletion, symlink safety, refresh after external removal, and no-argument folder
+picking with keyboard, mouse, and path completion. PTY tests also cover the scan
+splash, progress-bar placement and colors, virtual-filesystem notices,
+current-directory progress, and centered logo.
