@@ -938,26 +938,35 @@ static void draw_details_dialog(Ui *ui)
 
 static const char *const help_text_lines[] = {
     "Key bindings",
-    "Up/Down, k/j       Move selection",
-    "Home/End, g/G      First/last entry",
-    "Page Up/Down, b/f  Scroll one page",
-    "Enter/Right/l      Open directory/view file",
-    "Backspace/Left/h   Parent directory",
-    "d/Delete           Delete (confirms first)",
-    "Mouse click        Select entry",
-    "Mouse double-click Open directory/view file",
-    "Mouse right-click  Delete/Details menu",
-    "Mouse wheel        Move selection",
-    "? / F1             Show this help",
-    "q/Ctrl-C quit; Ctrl-L redraw",
+    "",
+    "Navigation",
+    "  Up/Down, k/j        Move selection",
+    "  Home/End, g/G       First/last entry",
+    "  Page Up/Down, b/f   Scroll one page",
+    "",
+    "Actions",
+    "  Enter/Right/l       Open directory or view file",
+    "  Backspace/Left/h    Go to parent directory",
+    "  d/Delete            Delete (asks for confirmation)",
+    "",
+    "Mouse",
+    "  Click               Select entry",
+    "  Double-click        Open directory or view file",
+    "  Right-click         Delete/Details menu",
+    "  Wheel               Move selection",
+    "",
+    "Help and display",
+    "  ? / F1              Show this help",
+    "  q / Ctrl-C          Quit",
+    "  Ctrl-L              Redraw",
     "",
     "About",
-    "Apparent bytes; hidden files included.",
-    "Symbolic links are not followed.",
-    "Virtual filesystems skipped by default.",
-    "Use -a to include them.",
-    "Delete always asks for confirmation.",
-    "Graphical file viewing uses the system viewer.",
+    "  Apparent bytes; hidden files included.",
+    "  Symbolic links are not followed.",
+    "  Virtual filesystems skipped by default.",
+    "  Use -a to include them.",
+    "  Delete always asks for confirmation.",
+    "  Graphical file viewing uses the system viewer.",
 };
 #define HELP_TEXT_COUNT (sizeof(help_text_lines) / sizeof(help_text_lines[0]))
 
@@ -1043,7 +1052,7 @@ static void draw_help_dialog(Ui *ui)
     for (row = 0; row < visible &&
                 ui->help_scroll + (size_t)row < HELP_TEXT_COUNT; ++row) {
         const char *text = help_text_lines[ui->help_scroll + (size_t)row];
-        int bold = strcmp(text, "Key bindings") == 0 || strcmp(text, "About") == 0;
+        int bold = text[0] != '\0' && text[0] != ' ';
 
         draw_help_text(dialog, dialog.y + 4 + row, dialog.x + 1,
                        dialog.width - 2, text, bold);

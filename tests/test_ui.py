@@ -778,12 +778,19 @@ def test_help_dialog():
             assert b"Help" in output
             assert re.search(rb"tuidirstat \d+\.\d+\.\d+", output)
             assert b"Up/Down" in output
+            assert b"  Up/Down, k/j        Move selection" in output
+            assert b"Navigation" in output
+            assert b"Actions" in output
+            assert b"Mouse" in output
             assert re.search(rb"\x1b\[1;30;47m\x1b\[2;2HHelp", output)
             assert b"\x1b[0m\x1b[47;30m" in output
 
             marked = session.mark()
             session.send(b"\x1b[F")
             session.wait_for(b"Graphical file viewing", marked)
+            end_output = bytes(session.output[marked:])
+            assert b"Help and display" in end_output
+            assert b"About" in end_output
             marked = session.mark()
             session.send(b"?")
             session.wait_for(b"Legend:", marked)
