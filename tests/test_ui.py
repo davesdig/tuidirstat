@@ -216,10 +216,20 @@ def test_splash_centered():
             lines = [re.sub(r"\x1b\[[0-9;]*m", "", line)
                      for line in logo.splitlines()]
             width = max(len(line) for line in lines)
-            row = 4 + (40 - 4 - len(lines)) // 2 + 1
+            logo_top = 2 + (40 - 2 - (len(lines) + 2)) // 2
+            row = logo_top + 1
             column = (100 - width) // 2 + 1
             expected = ("\x1b[%d;%dH" % (row, column)).encode()
             assert expected in session.output
+
+            # The bar is directly below the logo and centered to its width.
+            bar_text = "[----------]   0%"
+            bar_row = logo_top + len(lines) + 1
+            bar_column = (100 - width) // 2 + (width - len(bar_text)) // 2 + 1
+            expected_bar = ("\x1b[%d;%dH" % (bar_row, bar_column)).encode()
+            assert expected_bar in session.output
+            assert b"\x1b[38;2;138;90;54m" in session.output
+            assert b"\x1b[38;2;76;175;80m" in session.output
         finally:
             session.close()
 

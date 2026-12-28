@@ -52,12 +52,16 @@ The input and output must be attached to a terminal. The interface needs at
 least 20 columns by 8 rows. While scanning, a splash screen shows the
 TUIDirStat logo from `logo-ascii-color.txt`, the current directory being visited,
 and live entry/directory counts. The logo is centered in the splash area below
-the progress header, with centered cropping on smaller terminals. It is redrawn
-when the terminal is resized during scanning. It is loaded from the working
-directory or next to the executable. Periodic directory and count refreshes are
-throttled to one update every 100 ms; initial and final notifications are still
-emitted. A first pass counts the entries; a second pass then shows a determinate
-0–100% progress bar. The bar remains below 100% until the second scan finishes
+the title and current-directory header, with centered cropping on smaller
+terminals. The progress bar sits directly below the logo and is centered within
+its visible width, with the counts directly underneath. The bar is brown at 0%,
+transitions through orange,
+yellow, and light green, and is green at 100%. The splash is redrawn when the
+terminal is resized during scanning. It is loaded from the working directory or
+next to the executable. Periodic directory and count refreshes are throttled to
+one update every 100 ms; initial and final notifications are still emitted. A
+first pass counts the entries; a second pass then shows a determinate 0–100%
+progress bar. The bar remains below 100% until the second scan finishes
 successfully. Filesystem changes between passes can make the percentage
 approximate. Final counts are shown before the interactive interface opens.
 Ctrl+C terminates an in-progress scan.

@@ -235,59 +235,6 @@ static size_t splash_percentage(size_t entries, size_t total_entries,
     return (size_t)percentage;
 }
 
-static void render_progress(Splash *splash, const char *current_directory,
-                            size_t entries, size_t directories, int counting,
-                            size_t total_entries, size_t animation_step, int complete)
-{
-    char bar[11];
-    char line[256];
-    size_t percentage;
-    size_t i;
-
-    if (current_directory == NULL) {
-        current_directory = splash->root;
-    }
-    if (current_directory == NULL) {
-        current_directory = "";
-    }
-    percentage = splash_percentage(entries, total_entries, counting, complete);
-    for (i = 0; i < 10; ++i) {
-        int marked = counting && !complete ? i == animation_step % 10 :
-                     i < percentage / 10;
-
-        bar[i] = (char)(marked ? '#' : ' ');
-    }
-    bar[10] = '\0';
-
-    if (splash->rows > 0) {
-        cursor_to(0, 0);
-        fputs("\033[K", stderr);
-        write_clipped("TUIDirStat | scanning", splash->columns);
-    }
-    if (splash->rows > 1) {
-        cursor_to(1, 0);
-        fputs("\033[K", stderr);
-        write_clipped("Scanning: ", splash->columns);
-        if (splash->columns > 10) {
-            write_clipped(current_directory, splash->columns - 10);
-        }
-    }
-    if (counting && !complete) {
-        snprintf(line, sizeof(line),
-                 "Counting entries | [%s] | %zu entries | %zu directories",
-                 bar, entries, directories);
-    } else {
-        snprintf(line, sizeof(line), "[%s] %3zu%% | %zu entries | %zu directories",
-                 bar, percentage, entries, directories);
-    }
-    if (splash->rows > 2) {
-        cursor_to(2, 0);
-        fputs("\033[K", stderr);
-        write_clipped(line, splash->columns);
-    }
-    fflush(stderr);
-}
-
 static size_t logo_line_width(const char *line, size_t length)
 {
     size_t offset = 0;
@@ -345,47 +292,239 @@ static size_t logo_dimensions(const char *logo, size_t length, size_t *line_coun
     return maximum_width;
 }
 
-static void draw_logo(Splash *splash)
-{
+typedef struct {
     size_t line_count;
     size_t maximum_width;
-    size_t available;
-    size_t first_line = 0;
+    size_t first_line;
     size_t visible_lines;
-    size_t source_skip = 0;
+    size_t source_skip;
+    int row_offset;
+    int terminal_column;
+    int line_width;
+    int footer_row;
+    int counts_row;
+    int footer_left;
+    int footer_width;
+    int valid;
+} LogoLayout;
+
+/* Lay out the logo and its two-line footer together. The footer starts
+ * immediately below the visible logo and uses the logo's visible width. */
+static void calculate_logo_layout(const Splash *splash, LogoLayout *layout)
+{
+    int rows = splash->rows > 0 ? splash->rows : 24;
+    int columns = splash->columns > 0 ? splash->columns : 80;
+    size_t available_rows;
+    size_t logo_rows;
+    size_t block_height;
+    int logo_width;
+
+    memset(layout, 0, sizeof(*layout));
+    layout->row_offset = 2;
+    layout->footer_row = rows - 2;
+    layout->counts_row = rows - 1;
+    layout->footer_width = columns;
+    if (rows < 4 || columns <= 0) {
+        layout->footer_row = -1;
+        layout->counts_row = -1;
+        return;
+    }
+    if (splash->logo_length == 0) {
+        return;
+    }
+
+    available_rows = (size_t)(rows - 2);
+    logo_rows = available_rows - 2;
+    if (logo_rows == 0) {
+        return;
+    }
+    layout->maximum_width = logo_dimensions(splash->logo, splash->logo_length,
+                                             &layout->line_count);
+    if (layout->line_count == 0 || layout->maximum_width == 0) {
+        return;
+    }
+
+    if (layout->line_count > logo_rows) {
+        layout->visible_lines = logo_rows;
+        layout->first_line = (layout->line_count - logo_rows) / 2;
+        layout->row_offset = 2;
+    } else {
+        layout->visible_lines = layout->line_count;
+        block_height = layout->line_count + 2;
+        layout->row_offset = 2 + (int)((available_rows - block_height) / 2);
+    }
+
+    if (layout->maximum_width <= (size_t)columns) {
+        layout->terminal_column = (int)(((size_t)columns - layout->maximum_width) / 2);
+        layout->line_width = columns - layout->terminal_column;
+        logo_width = (int)layout->maximum_width;
+    } else {
+        layout->source_skip = (layout->maximum_width - (size_t)columns) / 2;
+        layout->line_width = columns;
+        layout->terminal_column = 0;
+        logo_width = columns;
+    }
+    layout->footer_row = layout->row_offset + (int)layout->visible_lines;
+    layout->counts_row = layout->footer_row + 1;
+    layout->footer_left = layout->terminal_column;
+    layout->footer_width = logo_width;
+    layout->valid = 1;
+}
+
+static void write_centered_text(int row, int left, int width, const char *text)
+{
+    size_t length;
+    int padding = 0;
+
+    if (row < 0 || width <= 0) {
+        return;
+    }
+    length = strlen(text);
+    if (length < (size_t)width) {
+        padding = (int)(((size_t)width - length) / 2);
+    }
+    cursor_to(row, left + padding);
+    write_clipped(text, width - padding);
+}
+
+typedef struct {
+    int red;
+    int green;
+    int blue;
+} ProgressColor;
+
+static void write_progress_color(size_t percentage)
+{
+    static const ProgressColor stops[] = {
+        {138, 90, 54},   /* brown */
+        {200, 107, 54},  /* orange */
+        {242, 193, 78},  /* yellow */
+        {168, 224, 99},  /* light green */
+        {76, 175, 80},   /* green */
+    };
+    const size_t stop_count = sizeof(stops) / sizeof(stops[0]);
+    ProgressColor color = stops[0];
+    size_t scaled;
+    size_t index;
+    size_t fraction;
+
+    if (percentage >= 100) {
+        color = stops[stop_count - 1];
+    } else if (percentage > 0) {
+        scaled = percentage * (stop_count - 1);
+        index = scaled / 100;
+        fraction = scaled % 100;
+        if (index >= stop_count - 1) {
+            color = stops[stop_count - 1];
+        } else {
+            color.red = stops[index].red +
+                        (int)(((stops[index + 1].red - stops[index].red) *
+                               (int)fraction) / 100);
+            color.green = stops[index].green +
+                          (int)(((stops[index + 1].green - stops[index].green) *
+                                 (int)fraction) / 100);
+            color.blue = stops[index].blue +
+                         (int)(((stops[index + 1].blue - stops[index].blue) *
+                                (int)fraction) / 100);
+        }
+    }
+    fprintf(stderr, "\033[38;2;%d;%d;%dm", color.red, color.green, color.blue);
+}
+
+static void render_progress(Splash *splash, const char *current_directory,
+                            size_t entries, size_t directories, int counting,
+                            size_t total_entries, size_t animation_step, int complete)
+{
+    char bar[11];
+    char bar_line[32];
+    char counts_line[256];
+    size_t percentage;
+    size_t i;
+    int bar_cells = 10;
+    int counts_left;
+    int counts_width;
+    LogoLayout layout;
+
+    if (current_directory == NULL) {
+        current_directory = splash->root;
+    }
+    if (current_directory == NULL) {
+        current_directory = "";
+    }
+    calculate_logo_layout(splash, &layout);
+    percentage = splash_percentage(entries, total_entries, counting, complete);
+    if (layout.footer_width < bar_cells + 7) {
+        bar_cells = layout.footer_width - 7;
+        if (bar_cells < 1) {
+            bar_cells = 1;
+        }
+    }
+    for (i = 0; i < (size_t)bar_cells; ++i) {
+        int marked = counting && !complete ?
+                     i == animation_step % (size_t)bar_cells :
+                     i < percentage * (size_t)bar_cells / 100;
+
+        bar[i] = (char)(marked ? '#' : '-');
+    }
+    bar[(size_t)bar_cells] = '\0';
+    snprintf(bar_line, sizeof(bar_line), "[%s] %3zu%%", bar, percentage);
+    if (counting && !complete) {
+        snprintf(counts_line, sizeof(counts_line),
+                 "Counting entries | %zu entries | %zu directories",
+                 entries, directories);
+    } else {
+        snprintf(counts_line, sizeof(counts_line), "%zu entries | %zu directories",
+                 entries, directories);
+    }
+    counts_left = layout.footer_left;
+    counts_width = layout.footer_width;
+    if (counts_width <= 0 ||
+        (strlen(counts_line) > (size_t)counts_width && counts_width < splash->columns)) {
+        counts_left = 0;
+        counts_width = splash->columns;
+    }
+
+    if (splash->rows > 0) {
+        cursor_to(0, 0);
+        fputs("\033[K", stderr);
+        write_clipped("TUIDirStat | scanning", splash->columns);
+    }
+    if (splash->rows > 1) {
+        cursor_to(1, 0);
+        fputs("\033[K", stderr);
+        write_clipped("Scanning: ", splash->columns);
+        if (splash->columns > 10) {
+            write_clipped(current_directory, splash->columns - 10);
+        }
+    }
+    if (layout.footer_row >= 0 && layout.footer_row < splash->rows) {
+        cursor_to(layout.footer_row, 0);
+        fputs("\033[K", stderr);
+        write_progress_color(percentage);
+        write_centered_text(layout.footer_row, layout.footer_left,
+                            layout.footer_width, bar_line);
+        fputs("\033[0m", stderr);
+    }
+    if (layout.counts_row >= 0 && layout.counts_row < splash->rows) {
+        cursor_to(layout.counts_row, 0);
+        fputs("\033[K", stderr);
+        write_centered_text(layout.counts_row, counts_left, counts_width, counts_line);
+    }
+    fflush(stderr);
+}
+
+static void draw_logo(Splash *splash)
+{
+    LogoLayout layout;
     size_t offset = 0;
     size_t line_index = 0;
-    int row_offset = 4;
-    int terminal_column = 0;
-    int line_width;
 
-    if (splash->rows <= 4 || splash->columns <= 0 || splash->logo_length == 0) {
+    calculate_logo_layout(splash, &layout);
+    if (!layout.valid) {
         return;
     }
-    available = (size_t)(splash->rows - 4);
-    maximum_width = logo_dimensions(splash->logo, splash->logo_length, &line_count);
-    if (line_count == 0 || maximum_width == 0) {
-        return;
-    }
-
-    if (line_count > available) {
-        visible_lines = available;
-        first_line = (line_count - available) / 2;
-    } else {
-        visible_lines = line_count;
-        row_offset += (int)((available - line_count) / 2);
-    }
-
-    if (maximum_width <= (size_t)splash->columns) {
-        terminal_column = (int)(((size_t)splash->columns - maximum_width) / 2);
-        line_width = splash->columns - terminal_column;
-    } else {
-        source_skip = (maximum_width - (size_t)splash->columns) / 2;
-        line_width = splash->columns;
-    }
-
     while (offset < splash->logo_length &&
-           line_index < first_line + visible_lines) {
+           line_index < layout.first_line + layout.visible_lines) {
         size_t start = offset;
         size_t end;
 
@@ -396,10 +535,11 @@ static void draw_logo(Splash *splash)
         if (end > start && splash->logo[end - 1] == '\r') {
             --end;
         }
-        if (line_index >= first_line) {
-            cursor_to(row_offset + (int)(line_index - first_line), terminal_column);
+        if (line_index >= layout.first_line) {
+            cursor_to(layout.row_offset + (int)(line_index - layout.first_line),
+                      layout.terminal_column);
             write_logo_line(splash->logo + start, end - start,
-                            source_skip, line_width);
+                            layout.source_skip, layout.line_width);
         }
         ++line_index;
         if (offset < splash->logo_length && splash->logo[offset] == '\n') {
