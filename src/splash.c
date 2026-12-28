@@ -162,12 +162,14 @@ static char *read_logo_file(const char *path, size_t *length)
     return data;
 }
 
-static char *load_logo(size_t *length)
+static char *load_logo(const char *filename, size_t *length)
 {
-    char *data = read_logo_file("logo-ascii-color.txt", length);
+    char *data;
     char executable[4096];
     ssize_t count;
 
+    *length = 0;
+    data = read_logo_file(filename, length);
     if (data != NULL && *length > 0) {
         return data;
     }
@@ -180,18 +182,22 @@ static char *load_logo(size_t *length)
         executable[count] = '\0';
         slash = strrchr(executable, '/');
         if (slash != NULL) {
-            static const char suffix[] = "/logo-ascii-color.txt";
             size_t directory_length = (size_t)(slash - executable);
             char candidate[4096];
 
-            if (directory_length + sizeof(suffix) <= sizeof(candidate)) {
-                memcpy(candidate, executable, directory_length);
-                memcpy(candidate + directory_length, suffix, sizeof(suffix));
-                data = read_logo_file(candidate, length);
-                if (data != NULL && *length > 0) {
-                    return data;
+            if (directory_length < sizeof(candidate)) {
+                int written = snprintf(candidate + directory_length,
+                                       sizeof(candidate) - directory_length,
+                                       "/%s", filename);
+
+                if (written > 0 &&
+                    (size_t)written < sizeof(candidate) - directory_length) {
+                    data = read_logo_file(candidate, length);
+                    if (data != NULL && *length > 0) {
+                        return data;
+                    }
+                    free(data);
                 }
-                free(data);
             }
         }
     }
@@ -294,6 +300,64 @@ static size_t logo_dimensions(const char *logo, size_t length, size_t *line_coun
     return maximum_width;
 }
 
+static int logo_fits(const char *logo, size_t length, int rows, int columns)
+{
+    size_t line_count;
+    size_t width;
+    size_t logo_rows;
+
+    if (logo == NULL || length == 0 || rows < 4 || columns <= 0) {
+        return 0;
+    }
+    width = logo_dimensions(logo, length, &line_count);
+    logo_rows = (size_t)(rows - 4);
+    return logo_rows > 0 && line_count <= logo_rows &&
+           width <= (size_t)columns;
+}
+
+static void select_logo(const Splash *splash, int rows, int columns,
+                        const char **logo, size_t *length)
+{
+    const char *full = splash->logo_owned ? splash->logo : NULL;
+    const char *two_thirds = splash->logo_two_thirds_owned ?
+                             splash->logo_two_thirds : NULL;
+    const char *half = splash->logo_half_owned ? splash->logo_half : NULL;
+    size_t full_length = splash->logo_length;
+    size_t two_thirds_length = splash->logo_two_thirds_length;
+    size_t half_length = splash->logo_half_length;
+
+    if (full != NULL && logo_fits(full, full_length, rows, columns)) {
+        *logo = full;
+        *length = full_length;
+        return;
+    }
+    if (two_thirds != NULL &&
+        logo_fits(two_thirds, two_thirds_length, rows, columns)) {
+        *logo = two_thirds;
+        *length = two_thirds_length;
+        return;
+    }
+    /* Use the smallest available logo when neither larger one fits. The
+     * layout retains its existing cropping behavior for very small terms. */
+    if (half != NULL) {
+        *logo = half;
+        *length = half_length;
+        return;
+    }
+    if (two_thirds != NULL) {
+        *logo = two_thirds;
+        *length = two_thirds_length;
+        return;
+    }
+    if (full != NULL) {
+        *logo = full;
+        *length = full_length;
+        return;
+    }
+    *logo = splash->logo;
+    *length = splash->logo_length;
+}
+
 /* Return the interior bounds of a blank row between two vertical border
  * characters. ANSI color sequences do not contribute to the column positions. */
 static int logo_blank_interior_bounds(const char *line, size_t length,
@@ -383,6 +447,8 @@ static size_t find_logo_bar_line(const char *logo, size_t length,
 }
 
 typedef struct {
+    const char *logo;
+    size_t logo_length;
     size_t line_count;
     size_t maximum_width;
     size_t first_line;
@@ -418,6 +484,7 @@ static void calculate_logo_layout(const Splash *splash, LogoLayout *layout)
     int logo_width;
 
     memset(layout, 0, sizeof(*layout));
+    select_logo(splash, rows, columns, &layout->logo, &layout->logo_length);
     layout->row_offset = 2;
     layout->bar_row = -1;
     layout->footer_row = rows - 2;
@@ -428,7 +495,7 @@ static void calculate_logo_layout(const Splash *splash, LogoLayout *layout)
         layout->counts_row = -1;
         return;
     }
-    if (splash->logo_length == 0) {
+    if (layout->logo_length == 0) {
         return;
     }
 
@@ -437,12 +504,12 @@ static void calculate_logo_layout(const Splash *splash, LogoLayout *layout)
     if (logo_rows == 0) {
         return;
     }
-    layout->maximum_width = logo_dimensions(splash->logo, splash->logo_length,
+    layout->maximum_width = logo_dimensions(layout->logo, layout->logo_length,
                                              &layout->line_count);
     if (layout->line_count == 0 || layout->maximum_width == 0) {
         return;
     }
-    bar_source_line = find_logo_bar_line(splash->logo, splash->logo_length,
+    bar_source_line = find_logo_bar_line(layout->logo, layout->logo_length,
                                          &interior_start, &interior_end);
 
     if (layout->line_count > logo_rows) {
@@ -670,6 +737,8 @@ static void render_progress(Splash *splash, const char *current_directory,
 static void draw_logo(Splash *splash)
 {
     LogoLayout layout;
+    const char *logo;
+    size_t logo_length;
     size_t offset = 0;
     size_t line_index = 0;
 
@@ -677,26 +746,28 @@ static void draw_logo(Splash *splash)
     if (!layout.valid) {
         return;
     }
-    while (offset < splash->logo_length &&
+    logo = layout.logo;
+    logo_length = layout.logo_length;
+    while (offset < logo_length &&
            line_index < layout.first_line + layout.visible_lines) {
         size_t start = offset;
         size_t end;
 
-        while (offset < splash->logo_length && splash->logo[offset] != '\n') {
+        while (offset < logo_length && logo[offset] != '\n') {
             ++offset;
         }
         end = offset;
-        if (end > start && splash->logo[end - 1] == '\r') {
+        if (end > start && logo[end - 1] == '\r') {
             --end;
         }
         if (line_index >= layout.first_line) {
             cursor_to(layout.row_offset + (int)(line_index - layout.first_line),
                       layout.terminal_column);
-            write_logo_line(splash->logo + start, end - start,
+            write_logo_line(logo + start, end - start,
                             layout.source_skip, layout.line_width);
         }
         ++line_index;
-        if (offset < splash->logo_length && splash->logo[offset] == '\n') {
+        if (offset < logo_length && logo[offset] == '\n') {
             ++offset;
         }
     }
@@ -725,9 +796,21 @@ static void close_splash(Splash *splash)
     if (splash->logo_owned) {
         free(splash->logo);
     }
+    if (splash->logo_two_thirds_owned) {
+        free(splash->logo_two_thirds);
+    }
+    if (splash->logo_half_owned) {
+        free(splash->logo_half);
+    }
     splash->logo = NULL;
     splash->logo_length = 0;
+    splash->logo_two_thirds = NULL;
+    splash->logo_two_thirds_length = 0;
+    splash->logo_half = NULL;
+    splash->logo_half_length = 0;
     splash->logo_owned = 0;
+    splash->logo_two_thirds_owned = 0;
+    splash->logo_half_owned = 0;
 }
 
 void splash_start_with_options(Splash *splash, const char *root, int skip_virtual)
@@ -739,12 +822,24 @@ void splash_start_with_options(Splash *splash, const char *root, int skip_virtua
     splash->root = root;
     splash->skip_virtual = skip_virtual != 0;
     terminal_size(splash);
-    splash->logo = load_logo(&splash->logo_length);
-    if (splash->logo == NULL) {
+    splash->logo = load_logo("logo-ascii-color.txt", &splash->logo_length);
+    if (splash->logo != NULL) {
+        splash->logo_owned = 1;
+    }
+    splash->logo_two_thirds = load_logo("logo-ascii-color-two-thirds.txt",
+                                        &splash->logo_two_thirds_length);
+    if (splash->logo_two_thirds != NULL) {
+        splash->logo_two_thirds_owned = 1;
+    }
+    splash->logo_half = load_logo("logo-ascii-color-half.txt",
+                                  &splash->logo_half_length);
+    if (splash->logo_half != NULL) {
+        splash->logo_half_owned = 1;
+    }
+    if (splash->logo == NULL && splash->logo_two_thirds == NULL &&
+        splash->logo_half == NULL) {
         splash->logo = fallback_logo;
         splash->logo_length = strlen(fallback_logo);
-    } else {
-        splash->logo_owned = 1;
     }
     splash->active = 1;
     setlocale(LC_CTYPE, "");

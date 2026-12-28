@@ -4,6 +4,7 @@
 #include "ui.h"
 #include "layout.h"
 #include "delete.h"
+#include "version.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -50,6 +51,7 @@ typedef enum {
     ACTION_YES,
     ACTION_CANCEL,
     ACTION_CONTEXT_MENU,
+    ACTION_HELP,
     ACTION_MOUSE_PRESS,
     ACTION_MOUSE_RELEASE,
     ACTION_MOUSE_MOVE,
@@ -121,6 +123,8 @@ typedef struct {
     Rect context_menu_rect;
     int details_open;
     Node *details_node;
+    int help_open;
+    size_t help_scroll;
     char notice[256];
     int64_t notice_expires;
 } Ui;
@@ -717,7 +721,8 @@ static void draw_tooltip(Ui *ui)
     const char *text;
 
     if (ui->confirm_delete || ui->context_menu_open || ui->details_open ||
-        ui->hovered_legend < 0 || ui->hovered_legend >= LEGEND_ITEM_COUNT) {
+        ui->help_open || ui->hovered_legend < 0 ||
+        ui->hovered_legend >= LEGEND_ITEM_COUNT) {
         return;
     }
     text = legend_items[ui->hovered_legend].tooltip;
@@ -964,6 +969,130 @@ static void draw_details_dialog(Ui *ui)
     draw_detail_line(dialog, row, line);
 }
 
+static const char *const help_text_lines[] = {
+    "Key bindings",
+    "Up/Down, k/j       Move selection",
+    "Home/End, g/G      First/last entry",
+    "Page Up/Down, b/f  Scroll one page",
+    "Enter/Right/l      Open directory/view file",
+    "Backspace/Left/h   Parent directory",
+    "d/Delete           Delete (confirms first)",
+    "Mouse click        Select entry",
+    "Mouse double-click Open directory/view file",
+    "Mouse right-click  Delete/Details menu",
+    "Mouse wheel        Move selection",
+    "? / F1             Show this help",
+    "q/Ctrl-C quit; Ctrl-L redraw",
+    "",
+    "About",
+    "Apparent bytes; hidden files included.",
+    "Symbolic links are not followed.",
+    "Virtual filesystems skipped by default.",
+    "Use -a to include them.",
+    "Delete always asks for confirmation.",
+    "Graphical file viewing uses the system viewer.",
+};
+#define HELP_TEXT_COUNT (sizeof(help_text_lines) / sizeof(help_text_lines[0]))
+
+static void draw_help_text(Rect dialog, int row, int column, int width,
+                           const char *text, int bold)
+{
+    if (row <= dialog.y || row >= dialog.y + dialog.height - 1 || width <= 0) {
+        return;
+    }
+    fputs(bold ? "\033[1;30;47m" : "\033[30;47m", stdout);
+    draw_text(row, column, text, width);
+    fputs("\033[0m\033[47;30m", stdout);
+}
+
+static Rect help_dialog_rect(const Ui *ui)
+{
+    int width = ui->layout.columns;
+    int height = ui->layout.rows;
+
+    if (width > 80) {
+        width = 80;
+    }
+    if (height > 26) {
+        height = 26;
+    }
+    if (width < 20) {
+        width = ui->layout.columns;
+    }
+    if (height < 6) {
+        height = 6;
+    }
+    return (Rect){
+        .x = (ui->layout.columns - width) / 2,
+        .y = (ui->layout.rows - height) / 2,
+        .width = width,
+        .height = height,
+    };
+}
+
+static int help_visible_rows(const Ui *ui)
+{
+    int visible = help_dialog_rect(ui).height - 6;
+
+    return visible > 0 ? visible : 0;
+}
+
+static size_t help_max_scroll(const Ui *ui)
+{
+    size_t visible = (size_t)help_visible_rows(ui);
+
+    return HELP_TEXT_COUNT > visible ? HELP_TEXT_COUNT - visible : 0;
+}
+
+static void clamp_help_scroll(Ui *ui)
+{
+    size_t maximum = help_max_scroll(ui);
+
+    if (ui->help_scroll > maximum) {
+        ui->help_scroll = maximum;
+    }
+}
+
+static void draw_help_dialog(Ui *ui)
+{
+    Rect dialog = help_dialog_rect(ui);
+    char version[128];
+    char footer[128];
+    int visible = help_visible_rows(ui);
+    size_t maximum;
+    int row;
+
+    clamp_help_scroll(ui);
+    maximum = help_max_scroll(ui);
+    snprintf(version, sizeof(version), "tuidirstat %s  |  directory size explorer",
+             TUIDIRSTAT_VERSION);
+    draw_popup_frame(dialog, 1);
+    fputs("\033[47;30m", stdout);
+
+    draw_help_text(dialog, dialog.y + 1, dialog.x + 1, dialog.width - 2,
+                   "Help", 1);
+    draw_help_text(dialog, dialog.y + 2, dialog.x + 1, dialog.width - 2,
+                   version, 0);
+    for (row = 0; row < visible &&
+                ui->help_scroll + (size_t)row < HELP_TEXT_COUNT; ++row) {
+        const char *text = help_text_lines[ui->help_scroll + (size_t)row];
+        int bold = strcmp(text, "Key bindings") == 0 || strcmp(text, "About") == 0;
+
+        draw_help_text(dialog, dialog.y + 4 + row, dialog.x + 1,
+                       dialog.width - 2, text, bold);
+    }
+
+    if (maximum > 0) {
+        snprintf(footer, sizeof(footer),
+                 "Up/Down scroll  Home/End  Enter/Esc close");
+    } else {
+        snprintf(footer, sizeof(footer), "Enter/Esc/? close help");
+    }
+    draw_help_text(dialog, dialog.y + dialog.height - 2, dialog.x + 1,
+                   dialog.width - 2, footer, 0);
+    fputs("\033[0m", stdout);
+}
+
 static void draw_delete_confirmation(Ui *ui)
 {
     char prompt[512];
@@ -1037,9 +1166,12 @@ static void render(Ui *ui)
     } else if (ui->details_open) {
         draw_text(ui->layout.footer_y, 0, "Enter/Esc close details",
                   ui->layout.columns);
+    } else if (ui->help_open) {
+        draw_text(ui->layout.footer_y, 0,
+                  "Up/Down scroll  Enter/Esc/? close help", ui->layout.columns);
     } else {
         draw_text(ui->layout.footer_y, 0,
-                  "q quit  d delete  Enter open  Back space parent  arrows select  mouse",
+                  "q quit  d delete  Enter open  Backspace parent  arrows select  ? help  mouse",
                   ui->layout.columns);
     }
     draw_tooltip(ui);
@@ -1048,6 +1180,9 @@ static void render(Ui *ui)
     }
     if (ui->details_open && !confirming) {
         draw_details_dialog(ui);
+    }
+    if (ui->help_open && !confirming) {
+        draw_help_dialog(ui);
     }
     fflush(stdout);
 }
@@ -1393,6 +1528,12 @@ static void close_details(Ui *ui)
     ui->details_node = NULL;
 }
 
+static void close_help(Ui *ui)
+{
+    ui->help_open = 0;
+    ui->help_scroll = 0;
+}
+
 static void request_delete(Ui *ui, size_t index)
 {
     if (ui->current == NULL || index >= ui->current->child_count) {
@@ -1404,6 +1545,7 @@ static void request_delete(Ui *ui, size_t index)
     ui->context_menu_open = 0;
     ui->details_open = 0;
     ui->details_node = NULL;
+    close_help(ui);
     set_notice(ui, "");
 }
 
@@ -1415,6 +1557,17 @@ static void show_details(Ui *ui, size_t index)
     ui->details_node = ui->current->children[index];
     ui->details_open = 1;
     ui->context_menu_open = 0;
+    close_help(ui);
+}
+
+static void show_help(Ui *ui)
+{
+    close_context_menu(ui);
+    close_details(ui);
+    ui->help_open = 1;
+    ui->help_scroll = 0;
+    ui->hovered_legend = -1;
+    ui->last_click_valid = 0;
 }
 
 static void activate_context_menu(Ui *ui)
@@ -1495,6 +1648,55 @@ static int handle_context_menu_input(Ui *ui, const Input *input)
     }
 }
 
+static int handle_help_input(Ui *ui, const Input *input)
+{
+    size_t maximum = help_max_scroll(ui);
+    size_t page = (size_t)help_visible_rows(ui);
+
+    if (page == 0) {
+        page = 1;
+    }
+    switch (input->action) {
+    case ACTION_HELP:
+    case ACTION_CANCEL:
+    case ACTION_OPEN:
+    case ACTION_MOUSE_PRESS:
+    case ACTION_CONTEXT_MENU:
+    case ACTION_RESIZE:
+        close_help(ui);
+        return 1;
+    case ACTION_RENDER:
+        return 1;
+    case ACTION_UP:
+    case ACTION_WHEEL_UP:
+        if (ui->help_scroll > 0) {
+            --ui->help_scroll;
+        }
+        return 1;
+    case ACTION_DOWN:
+    case ACTION_WHEEL_DOWN:
+        if (ui->help_scroll < maximum) {
+            ++ui->help_scroll;
+        }
+        return 1;
+    case ACTION_PAGE_UP:
+        ui->help_scroll = page > ui->help_scroll ? 0 : ui->help_scroll - page;
+        return 1;
+    case ACTION_PAGE_DOWN:
+        ui->help_scroll += page;
+        clamp_help_scroll(ui);
+        return 1;
+    case ACTION_HOME:
+        ui->help_scroll = 0;
+        return 1;
+    case ACTION_END:
+        ui->help_scroll = maximum;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 static void position_context_menu(Ui *ui, int x, int y)
 {
     int menu_x = x;
@@ -1532,6 +1734,7 @@ static void handle_mouse(Ui *ui, const Input *input)
         ui->context_menu_open = 0;
         ui->details_open = 0;
         ui->details_node = NULL;
+        close_help(ui);
         return;
     }
     x = input->x - 1;
@@ -1559,6 +1762,7 @@ static void handle_mouse(Ui *ui, const Input *input)
         ui->context_menu_open = 1;
         ui->details_open = 0;
         ui->details_node = NULL;
+        close_help(ui);
         ui->last_click_valid = 0;
         position_context_menu(ui, x, y);
         return;
@@ -1696,6 +1900,8 @@ static Action escape_action(unsigned char final, const char *parameters)
         return ACTION_HOME;
     case 'F':
         return ACTION_END;
+    case 'P':
+        return ACTION_HELP;
     case '~':
         if (strcmp(parameters, "3") == 0) {
             return ACTION_DELETE;
@@ -1711,6 +1917,9 @@ static Action escape_action(unsigned char final, const char *parameters)
         }
         if (strcmp(parameters, "6") == 0) {
             return ACTION_PAGE_DOWN;
+        }
+        if (strcmp(parameters, "11") == 0) {
+            return ACTION_HELP;
         }
         return ACTION_NONE;
     default:
@@ -1878,6 +2087,9 @@ static Input read_input_timeout(int timeout_ms)
     case 12:
         input.action = ACTION_RENDER;
         break;
+    case '?':
+        input.action = ACTION_HELP;
+        break;
     case 27: {
         Action action = read_escape_sequence(&input);
         input.action = action;
@@ -1959,6 +2171,7 @@ int ui_run_with_options(Node *root, const ScanOptions *options)
             if (resize_requested) {
                 close_context_menu(&ui);
                 close_details(&ui);
+                close_help(&ui);
             }
             resize_requested = 0;
             render(&ui);
@@ -2002,6 +2215,16 @@ int ui_run_with_options(Node *root, const ScanOptions *options)
             }
             continue;
         }
+        if (ui.help_open) {
+            if (input.action == ACTION_QUIT) {
+                running = 0;
+            } else if (input.action == ACTION_MOUSE_RELEASE) {
+                continue;
+            } else if (handle_help_input(&ui, &input)) {
+                needs_render = 1;
+            }
+            continue;
+        }
         if (ui.details_open) {
             if (input.action == ACTION_QUIT) {
                 running = 0;
@@ -2036,6 +2259,10 @@ int ui_run_with_options(Node *root, const ScanOptions *options)
             ui.last_click_valid = 0;
         }
         switch (input.action) {
+        case ACTION_HELP:
+            show_help(&ui);
+            needs_render = 1;
+            break;
         case ACTION_CANCEL:
         case ACTION_QUIT:
             running = 0;

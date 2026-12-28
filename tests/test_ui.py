@@ -216,25 +216,36 @@ def test_scan_ctrl_c_after_picker():
 
 
 def test_splash_centered():
-    logo_path = os.path.join(os.path.dirname(BINARY), "logo-ascii-color.txt")
-    with open(logo_path, "rb") as stream:
-        logo = stream.read().decode("ascii")
-    lines = [re.sub(r"\x1b\[[0-9;]*m", "", line)
-             for line in logo.splitlines()]
-    width = max(len(line) for line in lines)
-    bar_source = max(index for index, line in enumerate(lines)
-                     if line.count("|") == 2 and not line.strip(" |"))
-    pipes = [index for index, character in enumerate(lines[bar_source])
-             if character == "|"]
-    interior_start = pipes[0] + 1
-    interior_end = pipes[1]
+    cases = (
+        (40, 100, "logo-ascii-color.txt"),
+        (25, 80, "logo-ascii-color-two-thirds.txt"),
+        (24, 80, "logo-ascii-color-half.txt"),
+        (40, 60, "logo-ascii-color-two-thirds.txt"),
+        (40, 40, "logo-ascii-color-half.txt"),
+    )
+    for rows, columns, logo_name in cases:
+        logo_path = os.path.join(os.path.dirname(BINARY), logo_name)
+        with open(logo_path, "rb") as stream:
+            logo = stream.read().decode("ascii")
+        lines = [re.sub(r"\x1b\[[0-9;]*m", "", line)
+                 for line in logo.splitlines()]
+        width = max(len(line) for line in lines)
+        bar_source = max(index for index, line in enumerate(lines)
+                         if line.count("|") == 2 and not line.strip(" |"))
+        pipes = [index for index, character in enumerate(lines[bar_source])
+                 if character == "|"]
+        interior_start = pipes[0] + 1
+        interior_end = pipes[1]
 
-    for rows, columns in ((40, 100), (24, 80)):
         with tempfile.TemporaryDirectory(prefix="tuidirstat-splash-center-") as root:
             session = Session(root, rows=rows, columns=columns)
             try:
                 session.wait_for(b"TUIDirStat")
                 session.drain(0.2)
+                plain_output = re.sub(rb"\x1b\[[0-9;]*m", b"",
+                                      bytes(session.output))
+                # The selected asset retains its bottom border when cropped.
+                assert lines[-1].strip().encode() in plain_output
                 available_rows = rows - 2
                 logo_rows = available_rows - 2
                 if len(lines) > logo_rows:
@@ -753,7 +764,117 @@ def test_modification_dates():
             session.close()
 
 
+def test_help_dialog():
+    with tempfile.TemporaryDirectory(prefix="tuidirstat-ui-help-") as root:
+        write_file(os.path.join(root, "file"), 10)
+        session = Session(root)
+        try:
+            session.wait_for(b"Legend:")
+            marked = session.mark()
+            session.send(b"?")
+            session.wait_for(b"Key bindings", marked)
+            output = bytes(session.output[marked:])
+            assert b"Help" in output
+            assert re.search(rb"tuidirstat \d+\.\d+\.\d+", output)
+            assert b"Up/Down" in output
+            assert re.search(rb"\x1b\[1;30;47m\x1b\[2;2HHelp", output)
+            assert b"\x1b[0m\x1b[47;30m" in output
+
+            marked = session.mark()
+            session.send(b"\x1b[F")
+            session.wait_for(b"Graphical file viewing", marked)
+            marked = session.mark()
+            session.send(b"?")
+            session.wait_for(b"Legend:", marked)
+
+            marked = session.mark()
+            session.send(b"\x1bOP")
+            session.wait_for(b"Key bindings", marked)
+            marked = session.mark()
+            session.send(b"\x1b")
+            session.wait_for(b"Legend:", marked)
+        finally:
+            session.close()
+
+
+def test_output_option():
+    with tempfile.TemporaryDirectory(prefix="tuidirstat-output-") as base:
+        root = os.path.join(base, "scan")
+        os.mkdir(root)
+        write_file(os.path.join(root, "a"), 3)
+        os.mkdir(os.path.join(root, "sub"))
+        write_file(os.path.join(root, "sub", "nested"), 7)
+        expected = (b"7  directory  sub\n"
+                    b"3  file       a\n")
+        human_expected = (b"7 B  directory  sub\n"
+                          b"3 B  file       a\n")
+
+        def run_output(arguments):
+            return subprocess.run([BINARY] + arguments,
+                                  stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE,
+                                  timeout=5, check=False)
+
+        # Omitting the filename selects stdout and implies quiet mode.
+        result = run_output(["-o", root])
+        assert result.returncode == 0
+        assert result.stdout == expected
+        assert result.stderr == b""
+        assert b"Scanning:" not in result.stdout
+        assert b"\x1b[" not in result.stdout
+        stdout_output = result.stdout
+
+        # A separate filename is accepted when a directory follows it.
+        output = os.path.join(base, "results.txt")
+        result = run_output(["-o", output, root])
+        assert result.returncode == 0
+        assert result.stdout == b"" and result.stderr == b""
+        with open(output, "rb") as stream:
+            assert stream.read() == expected
+
+        # Attached long and short filenames are unambiguous as well.
+        for option in ("--output=", "-o"):
+            attached = os.path.join(base, "attached-" + str(len(option)) + ".txt")
+            result = run_output([option + attached, root])
+            assert result.returncode == 0
+            assert result.stdout == b"" and result.stderr == b""
+            with open(attached, "rb") as stream:
+                assert stream.read() == expected
+
+        # The stdout stream can be consumed by another process.
+        head = subprocess.run(["head", "-n", "1"], input=stdout_output,
+                              stdout=subprocess.PIPE, check=True)
+        assert head.stdout == b"7  directory  sub\n"
+
+        # Human-readable sizes use the same aligned columns in either option order.
+        for arguments in (["--human-readable", "-o", root],
+                          ["-o", root, "--human-readable"],
+                          ["-H", "-o", root],
+                          ["-o", "-H", root]):
+            result = run_output(arguments)
+            assert result.returncode == 0
+            assert result.stdout == human_expected
+            assert result.stderr == b""
+            assert b"\t" not in result.stdout
+
+        # Output mode never falls back to the interactive picker.
+        result = run_output(["-o"])
+        assert result.returncode != 0
+        assert b"choose root directory" not in result.stdout + result.stderr
+
+
+def test_version_option():
+    for option in ("-V", "--version"):
+        result = subprocess.run([BINARY, option], check=True,
+                                capture_output=True, text=True)
+        assert re.fullmatch(r"tuidirstat \d+\.\d+\.\d+\n", result.stdout)
+        assert result.stderr == ""
+
+
 def main():
+    test_version_option()
+    test_help_dialog()
     test_picker_keyboard()
     test_picker_completion()
     test_picker_mouse()
@@ -761,6 +882,7 @@ def main():
     test_splash_centered()
     test_virtual_filesystem_notice()
     test_quiet_option()
+    test_output_option()
     test_navigation_and_mouse()
     test_file_double_click_headless()
     test_file_double_click_graphical()
