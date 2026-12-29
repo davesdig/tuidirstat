@@ -1,4 +1,4 @@
-# tuidirstat
+# TUIDirDtat
 
 ![TUIDirStat logo](tuidirstat-logo-readme.png)
 
